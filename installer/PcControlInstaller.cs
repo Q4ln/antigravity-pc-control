@@ -14,7 +14,7 @@ namespace PcControlInstaller
     {
         private const string ResourceName = "pc-control-payload.zip";
         private const string PluginDisplayName = "PC Control";
-        private const string PluginVersion = "1.1.0";
+        private const string PluginVersion = "1.2.0";
         private const string DefaultDirName = "pc-control";
 
         [DllImport("kernel32.dll", SetLastError = true)]

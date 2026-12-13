@@ -20,15 +20,32 @@ namespace PcControlMcp
     internal static class Program
     {
         private const string ServerName = "pc-control-desktop";
-        private const string ServerVersion = "1.1.0";
+        private const string ServerVersion = "1.2.0";
         private const string DefaultProtocolVersion = "2024-11-05";
+        private const int DefaultOcrMaxWidth = 0;
+        private const long PidCacheTtlMs = 5000;
+        private const long OcrCacheTtlMs = 300;
+        private const double ActionDeltaChangedThresholdPct = 0.2;
 
+        private static readonly Stopwatch MonotonicClock = Stopwatch.StartNew();
+        private static int _warmUpStarted = 0;
         private static Rectangle _lastCaptureRect = Rectangle.Empty;
         private static Point? _lastProgrammaticCursor = null;
         private static long _programmaticMoveSeq = 0;
         private static readonly object UiRefLock = new object();
         private static readonly Dictionary<string, UiRefEntry> UiRefCache = new Dictionary<string, UiRefEntry>(StringComparer.OrdinalIgnoreCase);
         private static readonly TimeSpan UiRefMaxAge = TimeSpan.FromMinutes(10);
+        private static readonly object UiSnapshotLock = new object();
+        private static readonly Dictionary<long, UiWindowSnapshot> UiSnapshots = new Dictionary<long, UiWindowSnapshot>();
+        private static readonly object PidCacheLock = new object();
+        private static readonly Dictionary<uint, PidCacheEntry> PidCache = new Dictionary<uint, PidCacheEntry>();
+        private static readonly object OcrCacheLock = new object();
+        private static OcrCacheEntry _lastOcrCache = null;
+        private static readonly object FrameCacheLock = new object();
+        private static readonly Dictionary<string, ScreenshotFrameSnapshot> FrameCache = new Dictionary<string, ScreenshotFrameSnapshot>(StringComparer.Ordinal);
+        private static readonly object CodecLock = new object();
+        private static ImageCodecInfo _cachedJpegCodec = null;
+        private static bool _jpegCodecResolved = false;
         private static readonly JavaScriptSerializer Json = CreateSerializer();
 
         private static JavaScriptSerializer CreateSerializer()
@@ -195,11 +212,7 @@ namespace PcControlMcp
                         return Json.Serialize(BuildErrorResponse(id, -32601, "Method not found: " + method));
                 }
 
-                Dictionary<string, object> ok = new Dictionary<string, object>();
-                ok["jsonrpc"] = "2.0";
-                ok["id"] = id;
-                ok["result"] = result;
-                return Json.Serialize(ok);
+                return SerializeJsonRpcSuccess(id, result);
             }
             catch (ArgumentException ex)
             {
@@ -210,6 +223,81 @@ namespace PcControlMcp
                 LogError("Error in " + method + ": " + ex.ToString());
                 return Json.Serialize(BuildErrorResponse(id, -32603, ex.Message));
             }
+        }
+
+        private static string SerializeJsonRpcSuccess(object id, object result)
+        {
+            Dictionary<string, object> resultDict = result as Dictionary<string, object>;
+            if (resultDict != null && resultDict.Count == 2 &&
+                resultDict.ContainsKey("content") && resultDict.ContainsKey("isError"))
+            {
+                List<object> content = resultDict["content"] as List<object>;
+                if (content != null && content.Count > 0)
+                {
+                    bool hasImage = false;
+                    int estimatedLen = 512;
+                    for (int i = 0; i < content.Count; i++)
+                    {
+                        Dictionary<string, object> item = content[i] as Dictionary<string, object>;
+                        if (item != null && string.Equals(GetString(item, "type", null), "image", StringComparison.Ordinal))
+                        {
+                            string dataStr = item.ContainsKey("data") ? (item["data"] as string) : null;
+                            if (dataStr != null)
+                            {
+                                hasImage = true;
+                                estimatedLen += dataStr.Length + 128;
+                            }
+                        }
+                        else if (item != null && item.ContainsKey("text"))
+                        {
+                            string txt = item["text"] as string;
+                            if (txt != null) estimatedLen += txt.Length + 64;
+                        }
+                    }
+
+                    if (hasImage)
+                    {
+                        StringBuilder sb = new StringBuilder(estimatedLen);
+                        sb.Append("{\"jsonrpc\":\"2.0\",\"id\":");
+                        sb.Append(Json.Serialize(id));
+                        sb.Append(",\"result\":{\"content\":[");
+                        for (int i = 0; i < content.Count; i++)
+                        {
+                            if (i > 0) sb.Append(',');
+                            Dictionary<string, object> item = content[i] as Dictionary<string, object>;
+                            string itemType = item != null ? GetString(item, "type", null) : null;
+                            string b64 = (item != null && item.ContainsKey("data")) ? (item["data"] as string) : null;
+                            string mime = (item != null && item.ContainsKey("mimeType")) ? (item["mimeType"] as string) : null;
+                            if (item != null && item.Count == 3 &&
+                                string.Equals(itemType, "image", StringComparison.Ordinal) &&
+                                b64 != null && mime != null)
+                            {
+                                // Zero-escape framing: Base64 ([A-Za-z0-9+/=]) never requires JSON escaping.
+                                sb.Append("{\"type\":\"image\",\"data\":\"");
+                                sb.Append(b64);
+                                sb.Append("\",\"mimeType\":");
+                                sb.Append(Json.Serialize(mime));
+                                sb.Append('}');
+                            }
+                            else
+                            {
+                                sb.Append(Json.Serialize(content[i]));
+                            }
+                        }
+                        bool isErr = GetBool(resultDict, "isError", false);
+                        sb.Append("],\"isError\":");
+                        sb.Append(isErr ? "true" : "false");
+                        sb.Append("}}");
+                        return sb.ToString();
+                    }
+                }
+            }
+
+            Dictionary<string, object> ok = new Dictionary<string, object>();
+            ok["jsonrpc"] = "2.0";
+            ok["id"] = id;
+            ok["result"] = result;
+            return Json.Serialize(ok);
         }
 
         private static Dictionary<string, object> BuildErrorResponse(object id, int code, string message)
@@ -248,7 +336,55 @@ namespace PcControlMcp
             result["protocolVersion"] = negotiated;
             result["capabilities"] = capabilities;
             result["serverInfo"] = serverInfo;
+
+            StartBackgroundWarmUp();
             return result;
+        }
+
+        private static void StartBackgroundWarmUp()
+        {
+            if (Interlocked.CompareExchange(ref _warmUpStarted, 1, 0) != 0)
+            {
+                return;
+            }
+            try
+            {
+                NativeOcr.WarmUpAsync();
+            }
+            catch
+            {
+            }
+            try
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        ImageCodecInfo codec = GetJpegCodec();
+                        if (codec != null)
+                        {
+                            GC.KeepAlive(codec);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    try
+                    {
+                        AutomationElement root = AutomationElement.RootElement;
+                        if (root != null)
+                        {
+                            GC.KeepAlive(root);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                });
+            }
+            catch
+            {
+            }
         }
 
         private static Dictionary<string, object> WindowSelectorSchema(string description)
@@ -291,6 +427,8 @@ namespace PcControlMcp
                     { "y", Prop("integer", "For 'move_resize': target top pixel coordinate.") },
                     { "width", Prop("integer", "For 'move_resize': target width in pixels.") },
                     { "height", Prop("integer", "For 'move_resize': target height in pixels.") },
+                    { "observe_after", EnumProp("For focus/launch/minimize/maximize/restore/move_resize: immediately return a settled post-action observation in the same call: 'none' (default), 'screenshot', 'annotated', 'ocr', or 'ui'.", new[] { "none", "screenshot", "annotated", "ocr", "ui" }) },
+                    { "observe_settle_ms", Prop("integer", "Max settle wait in ms before capturing observe_after observation (default 180, max 5000).") },
                     { "allow_protected", Prop("boolean", "Allow acting on protected apps (password managers, OS security prompts). Default false; pass true only with explicit user permission.") }
                 }, new[] { "action" })
             ));
@@ -313,6 +451,9 @@ namespace PcControlMcp
                     { "index", Prop("integer", "Zero-based match index when multiple elements match (default 0).") },
                     { "interactive_only", Prop("boolean", "For 'inspect': return only interactive controls (default true).") },
                     { "compact", Prop("boolean", "For 'inspect': if true, return compact single-line text entries in 'lines' instead of verbose 'elements' objects (default false; cuts payload size ~75%).") },
+                    { "auto_fallback", Prop("boolean", "For 'inspect': cap UIA walk to min(timeout_ms, 800)ms; if target is a remote/game canvas or UIA finds 0 elements, automatically fall back in the same call to compact OCR + fast screenshot (default false).") },
+                    { "root_ref", Prop("string", "For 'inspect': walk only the subtree rooted at this cached element ref (e.g. 'e12') instead of the whole window.") },
+                    { "diff_only", Prop("boolean", "For 'inspect': compare against the previous ui(inspect) snapshot on this window and return only added, changed, and removed elements (default false).") },
                     { "max_depth", Prop("integer", "Maximum UIA tree depth for BFS traversal (default 8, max 20).") },
                     { "max_elements", Prop("integer", "Maximum elements returned by 'inspect' (default 80, max 300).") },
                     { "timeout_ms", Prop("integer", "Time budget in ms: default 2500 (max 10000) for inspect/click/etc., or wait timeout default 15000 (max 60000) for action='wait'.") },
@@ -330,6 +471,9 @@ namespace PcControlMcp
                     { "clear_first", Prop("boolean", "For 'set_text': clear existing text first (default true).") },
                     { "press_enter", Prop("boolean", "For 'set_text': press Enter after entering text (default false).") },
                     { "wait_after_ms", Prop("integer", "Optional pause in ms after acting (0..30000).") },
+                    { "track_change", Prop("boolean", "For foreground click/set_text/select/toggle: automatically compute lightweight visual_changed, diff_pct, and active_window_changed delta (default true).") },
+                    { "observe_after", EnumProp("For click/set_text/select/toggle/scroll_into_view: immediately return a settled post-action observation in the same call: 'none' (default), 'screenshot', 'annotated', 'ocr', or 'ui'.", new[] { "none", "screenshot", "annotated", "ocr", "ui" }) },
+                    { "observe_settle_ms", Prop("integer", "Max settle wait in ms before capturing observe_after observation (default 180, max 5000).") },
                     { "allow_protected", Prop("boolean", "Allow inspecting or interacting with protected apps (password managers, OS security prompts). Default false.") }
                 }, new[] { "action" })
             ));
@@ -358,6 +502,7 @@ namespace PcControlMcp
                     { "exact", Prop("boolean", "If true, match exact word, phrase, or line instead of substring (default false).") },
                     { "index", Prop("integer", "Zero-based match index when multiple matches are found (default 0).") },
                     { "language", Prop("string", "Optional BCP-47 language tag (e.g. 'en-US'). Omit to use Windows user profile languages.") },
+                    { "max_width", Prop("integer", "Optional maximum width in pixels before fast downscaling for OCR (default 0 for native full resolution; set e.g. 1600 to opt in to downscaling on 4K/large-font surfaces). Coordinates are rescaled back to exact screen pixels.") },
                     { "timeout_ms", Prop("integer", "For 'wait_text': timeout in milliseconds (default 15000, max 60000).") },
                     { "poll_ms", Prop("integer", "For 'wait_text': polling interval in milliseconds (default 300).") },
                     { "button", EnumProp("For 'click_text': mouse button ('left', 'right', 'middle').", new[] { "left", "right", "middle" }) },
@@ -367,6 +512,9 @@ namespace PcControlMcp
                     { "restore_cursor", Prop("boolean", "For foreground 'click_text': restore mouse cursor to its prior position after clicking (default false).") },
                     { "highlight", Prop("boolean", "For foreground 'click_text': flash a brief non-blocking visual click highlight ring at the click point (default true; disable via PC_CONTROL_HIGHLIGHT=0).") },
                     { "wait_after_ms", Prop("integer", "For 'click_text': optional pause in ms after clicking (0..30000).") },
+                    { "track_change", Prop("boolean", "For foreground 'click_text': automatically compute lightweight visual_changed, diff_pct, and active_window_changed delta (default true).") },
+                    { "observe_after", EnumProp("For 'click_text': immediately return a settled post-action observation in the same call: 'none' (default), 'screenshot', 'annotated', 'ocr', or 'ui'.", new[] { "none", "screenshot", "annotated", "ocr", "ui" }) },
+                    { "observe_settle_ms", Prop("integer", "Max settle wait in ms before capturing observe_after observation (default 180, max 5000).") },
                     { "allow_protected", Prop("boolean", "Allow capturing or clicking protected apps (password managers, OS security prompts). Default false.") }
                 }, null)
             ));
@@ -416,24 +564,30 @@ namespace PcControlMcp
                 {
                     { "actions", Dict(
                         "type", "array",
-                        "description", "Ordered list of action objects. Each object requires 'type': 'launch' | 'focus' | 'window' | 'wait_window' | 'click' | 'move' | 'drag' | 'scroll' | 'ui_click' | 'ui_set_text' | 'ui_select' | 'ui_toggle' | 'ui_scroll' | 'ui_wait' | 'ui_inspect' | 'ocr' | 'ocr_find' | 'ocr_click' | 'ocr_wait' | 'wait_for_change' | 'clipboard' | 'type' | 'key' | 'hotkey' | 'wait', plus that action's parameters.",
+                        "description", "Ordered list of action objects. Each object requires 'type': 'launch' | 'focus' | 'window' | 'wait_window' | 'click' | 'move' | 'drag' | 'scroll' | 'ui_click' | 'ui_set_text' | 'ui_select' | 'ui_toggle' | 'ui_scroll' | 'ui_wait' | 'ui_inspect' | 'ocr' | 'ocr_find' | 'ocr_click' | 'ocr_wait' | 'wait_for_change' | 'clipboard' | 'type' | 'key' | 'hotkey' | 'wait', plus that action's parameters. Any step also supports optional:true (skip on error instead of aborting batch) and ui_click/ui_set_text/ui_select/ui_toggle/ocr_click/ocr_find support retry_ms (0..15000) with adaptive polling.",
                         "items", Dict("type", "object")
                     ) },
                     { "stop_on_error", Prop("boolean", "Stop executing remaining actions if any step fails (default true).") },
                     { "failsafe", Prop("boolean", "Abort immediately if cursor enters top-left corner or user moves cursor > 120px away since the previous automated mouse step (default true). Global kill-switch Ctrl+Shift+F12 always aborts.") },
                     { "restore_cursor", Prop("boolean", "Default restore_cursor for foreground click steps in this batch unless overridden on a step (default false).") },
                     { "highlight", Prop("boolean", "Default visual click highlight for foreground click steps in this batch unless overridden on a step (default true).") },
-                    { "allow_protected", Prop("boolean", "Default allow_protected inherited by child steps and trailing screenshot unless overridden (default false).") },
+                    { "allow_protected", Prop("boolean", "Default allow_protected inherited by child steps and trailing observations unless overridden (default false).") },
                     { "default_delay_ms", Prop("integer", "Optional pause in ms inserted between actions (default 0, max 5000).") },
+                    { "settle_before_observe_ms", Prop("integer", "When >0 (max 5000), run fast visual settle diffing before capturing trailing screenshot_after / ui_after / ocr_after observations (default 0).") },
+                    { "ui_after", Prop("boolean", "If true, capture and return compact UI inspection of the active window after all actions complete (default false).") },
+                    { "ocr_after", Prop("boolean", "If true, capture and return compact OCR of the target/active window after all actions complete (default false).") },
                     { "screenshot_after", Prop("boolean", "If true, capture and return a screenshot after all actions complete (default false).") },
-                    { "screenshot_options", ObjProp("Optional parameters for the trailing screenshot (same as take_screenshot: active_window, window, client_area, max_width, format, quality, draw_cursor, grid, grid_step, annotate_ui, annotate_max_elements, save_path, wait_ms).", new Dictionary<string, object>
+                    { "screenshot_options", ObjProp("Optional parameters for the trailing screenshot (same as take_screenshot: preset, active_window, window, client_area, max_width, format, quality, grayscale, changed_only, draw_cursor, grid, grid_step, annotate_ui, annotate_max_elements, save_path, wait_ms).", new Dictionary<string, object>
                         {
+                            { "preset", EnumProp("Capture speed/quality preset: 'fast' (960px q65), 'balanced' (default 1280px q80), or 'hq' (native PNG).", new[] { "fast", "balanced", "hq" }) },
                             { "active_window", Prop("boolean", "Capture only the active foreground window.") },
                             { "window", WindowSelectorSchema("Capture a specific window.") },
                             { "client_area", Prop("boolean", "Crop captured window to its inner client area (excludes titlebar/borders).") },
-                            { "max_width", Prop("integer", "Max output width (default 1280, 0 for native).") },
-                            { "format", EnumProp("Image format.", new[] { "jpeg", "png" }) },
-                            { "quality", Prop("integer", "JPEG quality 1-100.") },
+                            { "max_width", Prop("integer", "Max output width (overrides preset; 0 for native).") },
+                            { "format", EnumProp("Image format (overrides preset).", new[] { "jpeg", "png" }) },
+                            { "quality", Prop("integer", "JPEG quality 1-100 (overrides preset).") },
+                            { "grayscale", Prop("boolean", "Convert screenshot to compact grayscale (default false).") },
+                            { "changed_only", Prop("boolean", "Crop tightly to changed region vs previous frame (+16px pad; falls back to full frame if no prior frame or >85% changed).") },
                             { "draw_cursor", Prop("boolean", "Draw cursor marker.") },
                             { "grid", Prop("boolean", "Overlay a translucent 0..1000 normalized coordinate grid (ideal for RDP/VM/game canvases).") },
                             { "grid_step", Prop("integer", "Grid line spacing in 0..1000 normalized units (default 100, range 50..500).") },
@@ -474,9 +628,12 @@ namespace PcControlMcp
                             { "height", Prop("integer", "Height in pixels.") }
                         }, new[] { "x", "y", "width", "height" }) },
                     { "wait_ms", Prop("integer", "Optional pause in ms before taking the screenshot (0..30000).") },
-                    { "max_width", Prop("integer", "Maximum output image width in pixels (default 1280). Set 0 for native full resolution.") },
-                    { "format", EnumProp("Image format: 'jpeg' (default, smaller) or 'png' (lossless).", new[] { "jpeg", "png" }) },
-                    { "quality", Prop("integer", "JPEG quality 1-100 (default 80). Ignored for PNG.") },
+                    { "preset", EnumProp("Speed/quality preset: 'fast' (max_width=960, quality=65, bilinear), 'balanced' (default: max_width=1280, quality=80, bilinear), or 'hq' (native full-res PNG, bicubic). Explicit max_width/format/quality override preset.", new[] { "fast", "balanced", "hq" }) },
+                    { "max_width", Prop("integer", "Maximum output image width in pixels (overrides preset; default 1280). Set 0 for native full resolution.") },
+                    { "format", EnumProp("Image format: 'jpeg' (default, smaller) or 'png' (lossless). Overrides preset.", new[] { "jpeg", "png" }) },
+                    { "quality", Prop("integer", "JPEG quality 1-100 (overrides preset; default 80). Ignored for PNG.") },
+                    { "grayscale", Prop("boolean", "Convert captured pixels to compact grayscale for text-heavy screens (default false).") },
+                    { "changed_only", Prop("boolean", "Compare against the previous captured frame for the same region/window and crop tightly to the changed bounding box (+16px pad, updating region & normalized coordinates; falls back to full frame if no prior frame or >85% changed). Default false.") },
                     { "draw_cursor", Prop("boolean", "If true (default), draw a visible high-contrast marker at the current mouse cursor position.") },
                     { "grid", Prop("boolean", "If true, overlay a translucent 0..1000 normalized coordinate grid with labeled ticks along the edges for pinpoint clicking on RDP, VM, or game canvases (default false).") },
                     { "grid_step", Prop("integer", "Grid line spacing in 0..1000 normalized units when grid=true (default 100, range 50..500).") },
@@ -524,7 +681,11 @@ namespace PcControlMcp
                     { "action", EnumProp("Button action: 'click' (default), 'down' (press and hold), or 'up' (release).", new[] { "click", "down", "up" }) },
                     { "restore_cursor", Prop("boolean", "For foreground clicks: restore mouse cursor to its prior position after clicking (default false).") },
                     { "highlight", Prop("boolean", "For foreground clicks: flash a brief non-blocking visual click highlight ring at the click point (default true; disable via PC_CONTROL_HIGHLIGHT=0).") },
+                    { "fast", Prop("boolean", "For foreground clicks: use snappier 5ms settle + 8ms button hold instead of 15ms + 22ms (default false).") },
                     { "wait_after_ms", Prop("integer", "Optional pause in ms after clicking (0..30000).") },
+                    { "track_change", Prop("boolean", "For foreground clicks: automatically compute lightweight visual_changed, diff_pct, and active_window_changed delta (default true).") },
+                    { "observe_after", EnumProp("Immediately return a settled post-action observation in the same call: 'none' (default), 'screenshot', 'annotated', 'ocr', or 'ui'.", new[] { "none", "screenshot", "annotated", "ocr", "ui" }) },
+                    { "observe_settle_ms", Prop("integer", "Max settle wait in ms before capturing observe_after observation (default 180, max 5000).") },
                     { "allow_protected", Prop("boolean", "Allow clicking protected apps (password managers, OS security prompts). Default false.") }
                 }, null)
             ));
@@ -577,7 +738,7 @@ namespace PcControlMcp
                     { "text", Prop("string", "The exact text to type.") },
                     { "mode", EnumProp("Typing mode: 'unicode' (default, layout-independent KEYEVENTF_UNICODE), 'scancode' (hardware scan codes via VkKeyScanEx — reliable in xrdp/VM consoles/login screens where Unicode input is dropped), or 'paste' (instant Ctrl+V preserving prior clipboard). Overrides paste/scancode flags when set.", new[] { "unicode", "scancode", "paste" }) },
                     { "scancode", Prop("boolean", "Shortcut for mode='scancode' (send hardware scan codes via VkKeyScanEx; falls back to Unicode for unmappable characters).") },
-                    { "interval_ms", Prop("integer", "Delay between characters in ms when not pasting (default 5).") },
+                    { "interval_ms", Prop("integer", "Delay between characters in ms when not pasting (default 5; set 0 for batched SendInput up to 64 chars per call in unicode mode).") },
                     { "paste", Prop("boolean", "Shortcut for mode='paste': paste instantly via Ctrl+V while preserving previous clipboard text.") },
                     { "paste_restore_delay_ms", Prop("integer", "When pasting, ms to wait after Ctrl+V before restoring prior clipboard (-1 or omit = auto: 300ms for remote/RDP apps like mstsc, 60ms otherwise; 0 = do not restore previous clipboard; max 5000).") },
                     { "clear_first", Prop("boolean", "If true, send Ctrl+A then Backspace before typing.") },
@@ -585,6 +746,9 @@ namespace PcControlMcp
                     { "window", WindowSelectorSchema("Optional window to focus (or target in background mode) before typing.") },
                     { "background", Prop("boolean", "If true (requires 'window' selector), send Win32 PostMessage WM_CHAR directly to the window or its focused child edit handle without stealing focus.") },
                     { "wait_after_ms", Prop("integer", "Optional pause in ms after typing (0..30000).") },
+                    { "track_change", Prop("boolean", "For foreground typing: automatically compute lightweight visual_changed, diff_pct, and active_window_changed delta (default true).") },
+                    { "observe_after", EnumProp("Immediately return a settled post-action observation in the same call: 'none' (default), 'screenshot', 'annotated', 'ocr', or 'ui'.", new[] { "none", "screenshot", "annotated", "ocr", "ui" }) },
+                    { "observe_settle_ms", Prop("integer", "Max settle wait in ms before capturing observe_after observation (default 180, max 5000).") },
                     { "allow_protected", Prop("boolean", "Allow typing into protected apps (password managers, OS security prompts). Default false.") }
                 }, new[] { "text" })
             ));
@@ -603,6 +767,9 @@ namespace PcControlMcp
                     { "window", WindowSelectorSchema("Optional window to focus (or target in background mode) before sending the key.") },
                     { "background", Prop("boolean", "If true (requires 'window' selector), send Win32 PostMessage WM_KEYDOWN/WM_KEYUP directly to the window without stealing focus.") },
                     { "wait_after_ms", Prop("integer", "Optional pause in ms after pressing (0..30000).") },
+                    { "track_change", Prop("boolean", "For foreground key presses: automatically compute lightweight visual_changed, diff_pct, and active_window_changed delta (default true).") },
+                    { "observe_after", EnumProp("Immediately return a settled post-action observation in the same call: 'none' (default), 'screenshot', 'annotated', 'ocr', or 'ui'.", new[] { "none", "screenshot", "annotated", "ocr", "ui" }) },
+                    { "observe_settle_ms", Prop("integer", "Max settle wait in ms before capturing observe_after observation (default 180, max 5000).") },
                     { "allow_protected", Prop("boolean", "Allow sending keys to protected apps (password managers, OS security prompts). Default false.") }
                 }, new[] { "key" })
             ));
@@ -618,6 +785,9 @@ namespace PcControlMcp
                     { "scancode", Prop("boolean", "If true, send hardware scan codes for DirectInput games.") },
                     { "window", WindowSelectorSchema("Optional window to focus before sending the hotkey.") },
                     { "wait_after_ms", Prop("integer", "Optional pause in ms after hotkey (0..30000).") },
+                    { "track_change", Prop("boolean", "Automatically compute lightweight visual_changed, diff_pct, and active_window_changed delta (default true).") },
+                    { "observe_after", EnumProp("Immediately return a settled post-action observation in the same call: 'none' (default), 'screenshot', 'annotated', 'ocr', or 'ui'.", new[] { "none", "screenshot", "annotated", "ocr", "ui" }) },
+                    { "observe_settle_ms", Prop("integer", "Max settle wait in ms before capturing observe_after observation (default 180, max 5000).") },
                     { "allow_protected", Prop("boolean", "Allow sending hotkeys to protected apps (password managers, OS security prompts). Default false.") }
                 }, null)
             ));
@@ -832,32 +1002,49 @@ namespace PcControlMcp
                 return ToolError(protErr);
             }
 
+            if (action == "focus" || action == "minimize" || action == "maximize" || action == "restore" || action == "move_resize")
+            {
+                string obsMode;
+                string obsErr;
+                if (!TryValidateObserveAfter(args, out obsMode, out obsErr))
+                {
+                    return ToolError(obsErr);
+                }
+            }
+
             if (action == "focus")
             {
                 bool focused = FocusWindowHandle(target.Hwnd);
                 WindowEntry refreshed = GetWindowEntry(target.Hwnd) ?? target;
-                return ToolJson(Dict("ok", true, "focused", focused, "window", WindowEntryToDict(refreshed)));
+                Dictionary<string, object> focusRes = Dict("ok", true, "focused", focused, "window", WindowEntryToDict(refreshed));
+                return FinalizeActionResponse(focusRes, args, null, refreshed, allowProtected, false, true);
             }
 
             if (action == "minimize")
             {
                 Native.ShowWindow(target.Hwnd, Native.SW_MINIMIZE);
                 Thread.Sleep(50);
-                return ToolJson(Dict("ok", true, "action", action, "window", WindowEntryToDict(GetWindowEntry(target.Hwnd) ?? target)));
+                WindowEntry refreshedMin = GetWindowEntry(target.Hwnd) ?? target;
+                Dictionary<string, object> minRes = Dict("ok", true, "action", action, "window", WindowEntryToDict(refreshedMin));
+                return FinalizeActionResponse(minRes, args, null, null, allowProtected, false, false);
             }
 
             if (action == "maximize")
             {
                 Native.ShowWindow(target.Hwnd, Native.SW_MAXIMIZE);
                 Thread.Sleep(50);
-                return ToolJson(Dict("ok", true, "action", action, "window", WindowEntryToDict(GetWindowEntry(target.Hwnd) ?? target)));
+                WindowEntry refreshedMax = GetWindowEntry(target.Hwnd) ?? target;
+                Dictionary<string, object> maxRes = Dict("ok", true, "action", action, "window", WindowEntryToDict(refreshedMax));
+                return FinalizeActionResponse(maxRes, args, null, refreshedMax, allowProtected, false, true);
             }
 
             if (action == "restore")
             {
                 Native.ShowWindow(target.Hwnd, Native.SW_RESTORE);
                 Thread.Sleep(50);
-                return ToolJson(Dict("ok", true, "action", action, "window", WindowEntryToDict(GetWindowEntry(target.Hwnd) ?? target)));
+                WindowEntry refreshedRest = GetWindowEntry(target.Hwnd) ?? target;
+                Dictionary<string, object> restRes = Dict("ok", true, "action", action, "window", WindowEntryToDict(refreshedRest));
+                return FinalizeActionResponse(restRes, args, null, refreshedRest, allowProtected, false, true);
             }
 
             if (action == "move_resize")
@@ -876,7 +1063,9 @@ namespace PcControlMcp
                 }
                 bool moved = Native.SetWindowPos(target.Hwnd, IntPtr.Zero, x, y, w, h, Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
                 Thread.Sleep(40);
-                return ToolJson(Dict("ok", moved, "action", action, "window", WindowEntryToDict(GetWindowEntry(target.Hwnd) ?? target)));
+                WindowEntry refreshedMove = GetWindowEntry(target.Hwnd) ?? target;
+                Dictionary<string, object> moveRes = Dict("ok", moved, "action", action, "window", WindowEntryToDict(refreshedMove));
+                return FinalizeActionResponse(moveRes, args, null, refreshedMove, allowProtected, false, true);
             }
 
             if (action == "close")
@@ -921,6 +1110,13 @@ namespace PcControlMcp
             {
                 return ToolError("Missing required parameter 'path' for window launch.");
             }
+            string obsMode;
+            string obsErr;
+            if (!TryValidateObserveAfter(args, out obsMode, out obsErr))
+            {
+                return ToolError(obsErr);
+            }
+            bool allowProtected = GetBool(args, "allow_protected", false);
             string launchArgs = GetString(args, "args", "");
             string workingDir = GetString(args, "working_dir", null);
             int waitMs = ClampInt(GetInt(args, "wait_for_window_ms", 0), 0, 60000);
@@ -1026,7 +1222,7 @@ namespace PcControlMcp
             {
                 res["window_found"] = false;
             }
-            return ToolJson(res);
+            return FinalizeActionResponse(res, args, null, foundWindow, allowProtected, false, foundWindow != null);
         }
 
         private static Dictionary<string, object> ExecuteWindowWait(Dictionary<string, object> args)
@@ -1046,6 +1242,7 @@ namespace PcControlMcp
             bool allowProtected = GetBool(args, "allow_protected", false);
 
             Stopwatch sw = Stopwatch.StartNew();
+            int attempt = 0;
             while (true)
             {
                 if (KillSwitch.IsAborted())
@@ -1081,7 +1278,8 @@ namespace PcControlMcp
                 {
                     return ToolJson(Dict("ok", false, "matched", false, "timed_out", true, "state", state, "elapsed_ms", (int)sw.ElapsedMilliseconds));
                 }
-                int sleepMs = Math.Min(pollMs, Math.Max(20, timeoutMs - (int)sw.ElapsedMilliseconds));
+                int sleepMs = GetAdaptivePollDelayMs(attempt, pollMs, timeoutMs - (int)sw.ElapsedMilliseconds);
+                attempt++;
                 if (!KillSwitch.SleepInterruptible(sleepMs))
                 {
                     return BuildKillSwitchAbortResult(Dict("matched", false, "state", state, "elapsed_ms", (int)sw.ElapsedMilliseconds));
@@ -1137,6 +1335,152 @@ namespace PcControlMcp
             public Rectangle Bounds;
         }
 
+        private sealed class UiSnapshotItem
+        {
+            public string Key;
+            public string RefId;
+            public string Name;
+            public string ControlTypeName;
+            public string AutomationId;
+            public string Value;
+            public bool IsEnabled;
+            public bool IsPassword;
+            public string IsChecked;
+            public bool? IsSelected;
+            public string IsExpandedStr;
+            public Rectangle Bounds;
+            public string CompactLine;
+            public Dictionary<string, object> DictCopy;
+        }
+
+        private sealed class UiWindowSnapshot
+        {
+            public long Hwnd;
+            public long CapturedTickMs;
+            public List<UiSnapshotItem> Items;
+            public Dictionary<string, UiSnapshotItem> ByKey;
+        }
+
+        private static string ComputeUiSnapshotKey(UiMatch m, Dictionary<string, int> occurrences)
+        {
+            string ct = (m.ControlTypeName ?? "").Trim().ToLowerInvariant();
+            string baseKey;
+            if (!string.IsNullOrEmpty(m.AutomationId))
+            {
+                baseKey = ct + "|id:" + m.AutomationId.Trim();
+            }
+            else
+            {
+                baseKey = ct + "|name:" + (m.Name ?? "").Trim();
+            }
+            int occ;
+            if (!occurrences.TryGetValue(baseKey, out occ))
+            {
+                occ = 0;
+            }
+            occurrences[baseKey] = occ + 1;
+            return baseKey + "#" + occ.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static UiWindowSnapshot BuildUiWindowSnapshot(IntPtr hwnd, Rectangle winRect, List<UiMatch> matches)
+        {
+            UiWindowSnapshot snap = new UiWindowSnapshot();
+            snap.Hwnd = hwnd.ToInt64();
+            snap.CapturedTickMs = MonotonicClock.ElapsedMilliseconds;
+            snap.Items = new List<UiSnapshotItem>(matches.Count);
+            snap.ByKey = new Dictionary<string, UiSnapshotItem>(StringComparer.OrdinalIgnoreCase);
+
+            Dictionary<string, int> occ = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < matches.Count; i++)
+            {
+                UiMatch m = matches[i];
+                string key = ComputeUiSnapshotKey(m, occ);
+                UiSnapshotItem item = new UiSnapshotItem();
+                item.Key = key;
+                item.RefId = m.RefId ?? "";
+                item.Name = m.Name ?? "";
+                item.ControlTypeName = m.ControlTypeName ?? "";
+                item.AutomationId = m.AutomationId ?? "";
+                item.Value = m.Value;
+                item.IsEnabled = m.IsEnabled;
+                item.IsPassword = m.IsPassword;
+                item.IsChecked = m.IsChecked;
+                item.IsSelected = m.IsSelected;
+                item.IsExpandedStr = m.IsExpanded != null ? Convert.ToString(m.IsExpanded, CultureInfo.InvariantCulture) : null;
+                item.Bounds = m.Bounds;
+                item.CompactLine = FormatUiMatchCompact(m);
+                item.DictCopy = UiMatchToDict(m, winRect);
+                snap.Items.Add(item);
+                snap.ByKey[key] = item;
+            }
+            return snap;
+        }
+
+        private static UiWindowSnapshot SwapUiWindowSnapshot(long hwndKey, UiWindowSnapshot next)
+        {
+            lock (UiSnapshotLock)
+            {
+                UiWindowSnapshot prev;
+                UiSnapshots.TryGetValue(hwndKey, out prev);
+                if (UiSnapshots.Count >= 32 && !UiSnapshots.ContainsKey(hwndKey))
+                {
+                    long oldestKey = 0;
+                    long oldestTick = long.MaxValue;
+                    foreach (KeyValuePair<long, UiWindowSnapshot> kv in UiSnapshots)
+                    {
+                        if (kv.Value.CapturedTickMs < oldestTick)
+                        {
+                            oldestTick = kv.Value.CapturedTickMs;
+                            oldestKey = kv.Key;
+                        }
+                    }
+                    if (oldestTick != long.MaxValue)
+                    {
+                        UiSnapshots.Remove(oldestKey);
+                    }
+                }
+                UiSnapshots[hwndKey] = next;
+                return prev;
+            }
+        }
+
+        private static List<string> DetectUiItemChanges(UiSnapshotItem prev, UiSnapshotItem curr)
+        {
+            List<string> changes = new List<string>();
+            if (!string.Equals(prev.Name ?? "", curr.Name ?? "", StringComparison.Ordinal))
+            {
+                changes.Add("name");
+            }
+            if (!string.Equals(prev.Value ?? "", curr.Value ?? "", StringComparison.Ordinal))
+            {
+                changes.Add("value");
+            }
+            if (prev.IsEnabled != curr.IsEnabled)
+            {
+                changes.Add("is_enabled");
+            }
+            if (!string.Equals(prev.IsChecked ?? "", curr.IsChecked ?? "", StringComparison.Ordinal))
+            {
+                changes.Add("is_checked");
+            }
+            if (prev.IsSelected != curr.IsSelected)
+            {
+                changes.Add("is_selected");
+            }
+            if (!string.Equals(prev.IsExpandedStr ?? "", curr.IsExpandedStr ?? "", StringComparison.Ordinal))
+            {
+                changes.Add("is_expanded");
+            }
+            if (Math.Abs(prev.Bounds.X - curr.Bounds.X) > 4 ||
+                Math.Abs(prev.Bounds.Y - curr.Bounds.Y) > 4 ||
+                Math.Abs(prev.Bounds.Width - curr.Bounds.Width) > 4 ||
+                Math.Abs(prev.Bounds.Height - curr.Bounds.Height) > 4)
+            {
+                changes.Add("bounds");
+            }
+            return changes;
+        }
+
         private static void PopulateUiRefCache(IntPtr hwnd, Rectangle windowBounds, List<UiMatch> matches)
         {
             DateTime now = DateTime.UtcNow;
@@ -1166,13 +1510,18 @@ namespace PcControlMcp
 
         private static bool TryParseRefId(Dictionary<string, object> args, out string normalizedRef, out string errorMsg)
         {
+            return TryParseRefIdFromKey(args, "ref", out normalizedRef, out errorMsg);
+        }
+
+        private static bool TryParseRefIdFromKey(Dictionary<string, object> args, string key, out string normalizedRef, out string errorMsg)
+        {
             normalizedRef = null;
             errorMsg = null;
-            if (args == null || !args.ContainsKey("ref") || args["ref"] == null)
+            if (args == null || !args.ContainsKey(key) || args[key] == null)
             {
                 return false;
             }
-            string raw = Convert.ToString(args["ref"], CultureInfo.InvariantCulture);
+            string raw = Convert.ToString(args[key], CultureInfo.InvariantCulture);
             if (raw == null)
             {
                 return false;
@@ -1196,8 +1545,69 @@ namespace PcControlMcp
                 return true;
             }
 
-            errorMsg = "Invalid element ref '" + raw + "'. Expected format like 'e1' or a positive integer.";
+            errorMsg = "Invalid element " + key + " '" + raw + "'. Expected format like 'e1' or a positive integer.";
             return false;
+        }
+
+        private static bool ResolveUiRootRef(
+            string rootRefId,
+            out AutomationElement rootElement,
+            out WindowEntry targetWin,
+            out string errorMsg)
+        {
+            rootElement = null;
+            targetWin = null;
+            errorMsg = null;
+
+            UiRefEntry entry;
+            lock (UiRefLock)
+            {
+                if (!UiRefCache.TryGetValue(rootRefId, out entry))
+                {
+                    errorMsg = "Element root_ref '" + rootRefId + "' not found in cache. Call ui(action='inspect') or take_screenshot(annotate_ui=true) to refresh refs.";
+                    return false;
+                }
+            }
+
+            if ((DateTime.UtcNow - entry.CreatedUtc) > UiRefMaxAge)
+            {
+                errorMsg = "Element root_ref '" + rootRefId + "' has expired. Re-run ui(action='inspect') to refresh refs.";
+                return false;
+            }
+
+            if (entry.Hwnd == IntPtr.Zero || !Native.IsWindow(entry.Hwnd))
+            {
+                errorMsg = "Target window for root_ref '" + rootRefId + "' no longer exists.";
+                return false;
+            }
+
+            targetWin = GetWindowEntry(entry.Hwnd);
+            if (targetWin == null)
+            {
+                errorMsg = "Target window for root_ref '" + rootRefId + "' is no longer accessible.";
+                return false;
+            }
+
+            if (entry.Element == null)
+            {
+                errorMsg = "Element root_ref '" + rootRefId + "' has no backing UIA element.";
+                return false;
+            }
+
+            try
+            {
+                // Verify backing element is still alive
+                ControlType ct = entry.Element.Current.ControlType;
+                if (ct != null) GC.KeepAlive(ct);
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Element root_ref '" + rootRefId + "' is stale (" + ex.Message + "). Re-inspect to refresh refs.";
+                return false;
+            }
+
+            rootElement = entry.Element;
+            return true;
         }
 
         private static bool ResolveUiRef(
@@ -1327,28 +1737,52 @@ namespace PcControlMcp
             return Rectangle.Empty;
         }
 
-        private static UiMatch BuildUiMatchFromElement(AutomationElement el, AutomationElement.AutomationElementInformation cur, Rectangle bounds)
+        private static UiMatch BuildUiMatchFromElement(AutomationElement el, AutomationElement.AutomationElementInformation info, Rectangle bounds)
         {
-            ControlType ct = cur.ControlType;
+            return BuildUiMatchFromElement(el, info, bounds, false);
+        }
+
+        private static UiMatch BuildUiMatchFromElement(AutomationElement el, AutomationElement.AutomationElementInformation info, Rectangle bounds, bool isCached)
+        {
+            ControlType ct = info.ControlType;
             string ctName = ct != null ? ct.ProgrammaticName.Replace("ControlType.", "") : "";
             UiMatch m = new UiMatch
             {
                 Element = el,
-                Name = cur.Name ?? "",
+                Name = info.Name ?? "",
                 ControlTypeName = ctName,
-                AutomationId = cur.AutomationId ?? "",
+                AutomationId = info.AutomationId ?? "",
                 Bounds = bounds
             };
-            PopulateUiMatchRichState(el, cur, m);
+            PopulateUiMatchRichState(el, info, isCached, m);
             return m;
         }
 
-        private static void PopulateUiMatchRichState(AutomationElement el, AutomationElement.AutomationElementInformation cur, UiMatch m)
+        private static void PopulateUiMatchRichState(AutomationElement el, AutomationElement.AutomationElementInformation info, UiMatch m)
         {
-            try { m.IsEnabled = cur.IsEnabled; } catch { }
+            PopulateUiMatchRichState(el, info, false, m);
+        }
+
+        private static void PopulateUiMatchRichState(AutomationElement el, AutomationElement.AutomationElementInformation info, bool isCached, UiMatch m)
+        {
+            try { m.IsEnabled = info.IsEnabled; }
+            catch
+            {
+                if (isCached)
+                {
+                    try { m.IsEnabled = el.Current.IsEnabled; } catch { }
+                }
+            }
 
             bool isPassword = false;
-            try { isPassword = cur.IsPassword; } catch { }
+            try { isPassword = info.IsPassword; }
+            catch
+            {
+                if (isCached)
+                {
+                    try { isPassword = el.Current.IsPassword; } catch { }
+                }
+            }
             m.IsPassword = isPassword;
 
             if (isPassword)
@@ -1361,7 +1795,20 @@ namespace PcControlMcp
                 try
                 {
                     object pat;
-                    if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pat))
+                    if (isCached)
+                    {
+                        if (el.TryGetCachedPattern(ValuePattern.Pattern, out pat))
+                        {
+                            string rawVal;
+                            try { rawVal = ((ValuePattern)pat).Cached.Value; }
+                            catch { rawVal = ((ValuePattern)pat).Current.Value; }
+                            if (!string.IsNullOrEmpty(rawVal))
+                            {
+                                valStr = rawVal.Length > 120 ? rawVal.Substring(0, 120) + "..." : rawVal;
+                            }
+                        }
+                    }
+                    else if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pat))
                     {
                         string rawVal = ((ValuePattern)pat).Current.Value;
                         if (!string.IsNullOrEmpty(rawVal))
@@ -1378,7 +1825,17 @@ namespace PcControlMcp
             try
             {
                 object pat;
-                if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+                if (isCached)
+                {
+                    if (el.TryGetCachedPattern(TogglePattern.Pattern, out pat))
+                    {
+                        ToggleState ts;
+                        try { ts = ((TogglePattern)pat).Cached.ToggleState; }
+                        catch { ts = ((TogglePattern)pat).Current.ToggleState; }
+                        m.IsChecked = ToggleStateToString(ts);
+                    }
+                }
+                else if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
                 {
                     m.IsChecked = ToggleStateToString(((TogglePattern)pat).Current.ToggleState);
                 }
@@ -1389,7 +1846,17 @@ namespace PcControlMcp
             try
             {
                 object pat;
-                if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+                if (isCached)
+                {
+                    if (el.TryGetCachedPattern(SelectionItemPattern.Pattern, out pat))
+                    {
+                        bool sel;
+                        try { sel = ((SelectionItemPattern)pat).Cached.IsSelected; }
+                        catch { sel = ((SelectionItemPattern)pat).Current.IsSelected; }
+                        m.IsSelected = sel;
+                    }
+                }
+                else if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
                 {
                     m.IsSelected = ((SelectionItemPattern)pat).Current.IsSelected;
                 }
@@ -1400,7 +1867,19 @@ namespace PcControlMcp
             try
             {
                 object pat;
-                if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
+                if (isCached)
+                {
+                    if (el.TryGetCachedPattern(ExpandCollapsePattern.Pattern, out pat))
+                    {
+                        ExpandCollapseState ecs;
+                        try { ecs = ((ExpandCollapsePattern)pat).Cached.ExpandCollapseState; }
+                        catch { ecs = ((ExpandCollapsePattern)pat).Current.ExpandCollapseState; }
+                        if (ecs == ExpandCollapseState.Expanded) m.IsExpanded = true;
+                        else if (ecs == ExpandCollapseState.Collapsed) m.IsExpanded = false;
+                        else if (ecs == ExpandCollapseState.PartiallyExpanded) m.IsExpanded = "partially_expanded";
+                    }
+                }
+                else if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
                 {
                     ExpandCollapseState ecs = ((ExpandCollapsePattern)pat).Current.ExpandCollapseState;
                     if (ecs == ExpandCollapseState.Expanded) m.IsExpanded = true;
@@ -1454,8 +1933,19 @@ namespace PcControlMcp
                 return ToolError("Unknown ui action '" + action + "'. Use 'inspect', 'click', 'set_text', 'select', 'toggle', 'scroll_into_view', or 'wait'.");
             }
 
+            if (action != "inspect")
+            {
+                string obsMode;
+                string obsErr;
+                if (!TryValidateObserveAfter(args, out obsMode, out obsErr))
+                {
+                    return ToolError(obsErr);
+                }
+            }
+
             bool background = GetBool(args, "background", false);
             bool allowProtected = GetBool(args, "allow_protected", false);
+            bool trackChange = GetBool(args, "track_change", true);
             string refId;
             string refErr;
             bool hasRef = TryParseRefId(args, out refId, out refErr);
@@ -1485,30 +1975,53 @@ namespace PcControlMcp
                 bool focusFirstRef = GetBool(args, "focus_first", defaultFocusRef);
                 if (focusFirstRef)
                 {
-                    FocusWindowHandle(targetWin.Hwnd);
-                    Thread.Sleep(40);
-                    targetWin = GetWindowEntry(targetWin.Hwnd) ?? targetWin;
-                    RefreshUiMatch(chosen);
+                    if (FocusWindowIfNeeded(targetWin.Hwnd, 40))
+                    {
+                        targetWin = GetWindowEntry(targetWin.Hwnd) ?? targetWin;
+                        RefreshUiMatch(chosen);
+                    }
                 }
             }
             else
             {
-                Dictionary<string, object> winSel = ExtractWindowSelector(args);
-                if (winSel != null)
+                AutomationElement rootElementOverride = null;
+                string rootRefId = null;
+                if (action == "inspect")
                 {
-                    targetWin = FindFirstMatchingWindow(winSel);
-                    if (targetWin == null)
+                    string rootRefErr;
+                    if (TryParseRefIdFromKey(args, "root_ref", out rootRefId, out rootRefErr))
                     {
-                        return ToolError("No visible window matched the selector.");
+                        string resolveRootErr;
+                        if (!ResolveUiRootRef(rootRefId, out rootElementOverride, out targetWin, out resolveRootErr))
+                        {
+                            return ToolError(resolveRootErr);
+                        }
+                    }
+                    else if (rootRefErr != null)
+                    {
+                        return ToolError(rootRefErr);
                     }
                 }
-                else
+
+                if (targetWin == null)
                 {
-                    IntPtr fg = Native.GetForegroundWindow();
-                    targetWin = fg != IntPtr.Zero ? GetWindowEntry(fg) : null;
-                    if (targetWin == null)
+                    Dictionary<string, object> winSel = ExtractWindowSelector(args);
+                    if (winSel != null)
                     {
-                        return ToolError("No active foreground window found.");
+                        targetWin = FindFirstMatchingWindow(winSel);
+                        if (targetWin == null)
+                        {
+                            return ToolError("No visible window matched the selector.");
+                        }
+                    }
+                    else
+                    {
+                        IntPtr fg = Native.GetForegroundWindow();
+                        targetWin = fg != IntPtr.Zero ? GetWindowEntry(fg) : null;
+                        if (targetWin == null)
+                        {
+                            return ToolError("No active foreground window found.");
+                        }
                     }
                 }
 
@@ -1522,9 +2035,10 @@ namespace PcControlMcp
                 bool focusFirst = GetBool(args, "focus_first", defaultFocus);
                 if (focusFirst)
                 {
-                    FocusWindowHandle(targetWin.Hwnd);
-                    Thread.Sleep(40);
-                    targetWin = GetWindowEntry(targetWin.Hwnd) ?? targetWin;
+                    if (FocusWindowIfNeeded(targetWin.Hwnd, 40))
+                    {
+                        targetWin = GetWindowEntry(targetWin.Hwnd) ?? targetWin;
+                    }
                 }
 
                 string exactName = GetString(args, "name", null);
@@ -1543,9 +2057,19 @@ namespace PcControlMcp
                     return ToolError("ui(action='" + action + "') requires 'ref' or at least one filter: name, name_contains, automation_id, or control_type.");
                 }
 
+                bool autoFallback = (action == "inspect") && GetBool(args, "auto_fallback", false);
+                bool isRemoteCanvas = IsRemoteCanvasProcess(targetWin.ProcessName);
+                if (autoFallback && isRemoteCanvas && rootElementOverride == null)
+                {
+                    return ExecuteUiInspectAutoFallback(targetWin, args, true);
+                }
+
+                int effectiveTimeoutMs = autoFallback ? Math.Min(timeoutMs, 800) : timeoutMs;
+
                 bool timedOut;
                 List<UiMatch> matches = FindUiElementsWithTimeout(
                     targetWin.Hwnd,
+                    rootElementOverride,
                     exactName,
                     nameContains,
                     automationId,
@@ -1554,7 +2078,7 @@ namespace PcControlMcp
                     action == "scroll_into_view",
                     maxDepth,
                     action == "inspect" ? maxElements : Math.Max(maxElements, index + 5),
-                    timeoutMs,
+                    effectiveTimeoutMs,
                     out timedOut
                 );
 
@@ -1562,9 +2086,38 @@ namespace PcControlMcp
 
                 if (action == "inspect")
                 {
+                    if (autoFallback && matches.Count == 0)
+                    {
+                        return ExecuteUiInspectAutoFallback(targetWin, args, isRemoteCanvas);
+                    }
+
                     bool compact = GetBool(args, "compact", false);
-                    bool isRemoteCanvas = IsRemoteCanvasProcess(targetWin.ProcessName);
+                    bool diffOnly = GetBool(args, "diff_only", false);
                     PopulateUiRefCache(targetWin.Hwnd, inspectWinRect, matches);
+
+                    UiWindowSnapshot curSnap = null;
+                    UiWindowSnapshot prevSnap = null;
+                    if (rootElementOverride == null || diffOnly)
+                    {
+                        curSnap = BuildUiWindowSnapshot(targetWin.Hwnd, inspectWinRect, matches);
+                        if (rootElementOverride == null)
+                        {
+                            prevSnap = SwapUiWindowSnapshot(targetWin.Hwnd.ToInt64(), curSnap);
+                        }
+                        else
+                        {
+                            lock (UiSnapshotLock)
+                            {
+                                UiSnapshots.TryGetValue(targetWin.Hwnd.ToInt64(), out prevSnap);
+                            }
+                        }
+                    }
+
+                    if (diffOnly)
+                    {
+                        return BuildUiInspectDiffResponse(targetWin, curSnap, prevSnap, compact, timedOut, maxElements, isRemoteCanvas, rootRefId);
+                    }
+
                     if (compact)
                     {
                         List<string> lines = new List<string>(matches.Count);
@@ -1580,6 +2133,10 @@ namespace PcControlMcp
                             "truncated", timedOut || lines.Count >= maxElements,
                             "lines", lines
                         );
+                        if (!string.IsNullOrEmpty(rootRefId))
+                        {
+                            compactRes["root_ref"] = rootRefId;
+                        }
                         if (isRemoteCanvas)
                         {
                             compactRes["hint"] = GetRemoteCanvasHint(targetWin.ProcessName);
@@ -1599,6 +2156,10 @@ namespace PcControlMcp
                         "truncated", timedOut || items.Count >= maxElements,
                         "elements", items
                     );
+                    if (!string.IsNullOrEmpty(rootRefId))
+                    {
+                        inspectRes["root_ref"] = rootRefId;
+                    }
                     if (isRemoteCanvas)
                     {
                         inspectRes["hint"] = GetRemoteCanvasHint(targetWin.ProcessName);
@@ -1620,6 +2181,9 @@ namespace PcControlMcp
 
             Rectangle winRect = targetWin.Bounds;
             int waitAfterMs = ClampInt(GetInt(args, "wait_after_ms", 0), 0, 30000);
+            bool trackUiDelta = !background && trackChange &&
+                (action == "click" || action == "set_text" || action == "select" || action == "toggle");
+            ActionDeltaBaseline deltaBase = CaptureActionDeltaBaseline(trackUiDelta, targetWin);
 
             if (action == "click")
             {
@@ -1640,7 +2204,8 @@ namespace PcControlMcp
                             return BuildKillSwitchAbortResult(Dict("background", true, "method", methodUsed));
                         }
                         RefreshUiMatch(chosen);
-                        return ToolJson(Dict("ok", true, "background", true, "method", methodUsed, "element", UiMatchToDict(chosen, winRect)));
+                        Dictionary<string, object> bgInvRes = Dict("ok", true, "background", true, "method", methodUsed, "element", UiMatchToDict(chosen, winRect));
+                        return FinalizeActionResponse(bgInvRes, args, null, targetWin, allowProtected, false, true);
                     }
 
                     IntPtr bgHwnd;
@@ -1652,14 +2217,15 @@ namespace PcControlMcp
                             return BuildKillSwitchAbortResult(Dict("background", true, "method", methodUsed));
                         }
                         RefreshUiMatch(chosen);
-                        return ToolJson(Dict(
+                        Dictionary<string, object> bgClkRes = Dict(
                             "ok", true,
                             "background", true,
                             "method", methodUsed,
                             "hwnd", bgHwnd.ToInt64(),
                             "client", PointToDict(bgClient.X, bgClient.Y),
                             "element", UiMatchToDict(chosen, winRect)
-                        ));
+                        );
+                        return FinalizeActionResponse(bgClkRes, args, null, targetWin, allowProtected, false, true);
                     }
                     return ToolError("Background click failed: element does not support UIA invoke patterns and has no valid clickable bounds or handle.");
                 }
@@ -1673,7 +2239,8 @@ namespace PcControlMcp
                             return BuildKillSwitchAbortResult(Dict("method", methodUsed));
                         }
                         RefreshUiMatch(chosen);
-                        return ToolJson(Dict("ok", true, "method", methodUsed, "element", UiMatchToDict(chosen, winRect)));
+                        Dictionary<string, object> invRes = Dict("ok", true, "method", methodUsed, "element", UiMatchToDict(chosen, winRect));
+                        return FinalizeActionResponse(invRes, args, deltaBase, targetWin, allowProtected, true, false);
                     }
                     if (!hasValidBounds)
                     {
@@ -1705,7 +2272,8 @@ namespace PcControlMcp
                             return BuildKillSwitchAbortResult(Dict("method", methodUsed));
                         }
                         RefreshUiMatch(chosen);
-                        return ToolJson(Dict("ok", true, "method", methodUsed, "element", UiMatchToDict(chosen, winRect)));
+                        Dictionary<string, object> fbRes = Dict("ok", true, "method", methodUsed, "element", UiMatchToDict(chosen, winRect));
+                        return FinalizeActionResponse(fbRes, args, deltaBase, targetWin, allowProtected, true, false);
                     }
                     throw;
                 }
@@ -1737,7 +2305,7 @@ namespace PcControlMcp
                 {
                     clickRes["cursor_restored"] = true;
                 }
-                return ToolJson(clickRes);
+                return FinalizeActionResponse(clickRes, args, deltaBase, targetWin, allowProtected, true, false);
             }
 
             if (action == "set_text")
@@ -1831,7 +2399,8 @@ namespace PcControlMcp
                     return BuildKillSwitchAbortResult(Dict("background", background, "method", methodUsed));
                 }
                 RefreshUiMatch(chosen);
-                return ToolJson(Dict("ok", true, "background", background, "method", methodUsed, "length", text.Length, "pressed_enter", pressEnter, "element", UiMatchToDict(chosen, winRect)));
+                Dictionary<string, object> setRes = Dict("ok", true, "background", background, "method", methodUsed, "length", text.Length, "pressed_enter", pressEnter, "element", UiMatchToDict(chosen, winRect));
+                return FinalizeActionResponse(setRes, args, deltaBase, targetWin, allowProtected, !background, background);
             }
 
             if (action == "select")
@@ -1891,7 +2460,8 @@ namespace PcControlMcp
                     return BuildKillSwitchAbortResult(Dict("action", "select", "background", background, "method", methodUsed));
                 }
                 RefreshUiMatch(chosen);
-                return ToolJson(Dict("ok", true, "action", "select", "background", background, "method", methodUsed, "element", UiMatchToDict(chosen, winRect)));
+                Dictionary<string, object> selRes = Dict("ok", true, "action", "select", "background", background, "method", methodUsed, "element", UiMatchToDict(chosen, winRect));
+                return FinalizeActionResponse(selRes, args, deltaBase, targetWin, allowProtected, !background, background);
             }
 
             if (action == "toggle")
@@ -2000,7 +2570,7 @@ namespace PcControlMcp
                 {
                     toggleRes["is_checked"] = chosen.IsChecked;
                 }
-                return ToolJson(toggleRes);
+                return FinalizeActionResponse(toggleRes, args, deltaBase, targetWin, allowProtected, !background, background);
             }
 
             if (action == "scroll_into_view")
@@ -2042,10 +2612,267 @@ namespace PcControlMcp
                 {
                     UpdateCachedRefBounds(chosen.RefId, chosen.Bounds, winRect);
                 }
-                return ToolJson(Dict("ok", true, "action", "scroll_into_view", "scrolled", scrolled, "method", methodUsed, "element", UiMatchToDict(chosen, winRect)));
+                Dictionary<string, object> scrollRes = Dict("ok", true, "action", "scroll_into_view", "scrolled", scrolled, "method", methodUsed, "element", UiMatchToDict(chosen, winRect));
+                return FinalizeActionResponse(scrollRes, args, null, targetWin, allowProtected, !background, background);
             }
 
             return ToolError("Unknown ui action '" + action + "'.");
+        }
+
+        private static Dictionary<string, object> BuildUiInspectDiffResponse(
+            WindowEntry targetWin,
+            UiWindowSnapshot curSnap,
+            UiWindowSnapshot prevSnap,
+            bool compact,
+            bool timedOut,
+            int maxElements,
+            bool isRemoteCanvas,
+            string rootRefId)
+        {
+            bool hadBaseline = (prevSnap != null);
+            List<object> addedOut = new List<object>();
+            List<object> changedOut = new List<object>();
+            List<object> removedOut = new List<object>();
+            List<string> unifiedLines = compact ? new List<string>() : null;
+            int unchangedCount = 0;
+
+            for (int i = 0; i < curSnap.Items.Count; i++)
+            {
+                UiSnapshotItem curItem = curSnap.Items[i];
+                UiSnapshotItem prevItem = null;
+                if (prevSnap != null)
+                {
+                    prevSnap.ByKey.TryGetValue(curItem.Key, out prevItem);
+                }
+
+                if (prevItem == null)
+                {
+                    if (compact)
+                    {
+                        addedOut.Add(curItem.CompactLine);
+                        unifiedLines.Add("+ " + curItem.CompactLine);
+                    }
+                    else
+                    {
+                        addedOut.Add(curItem.DictCopy);
+                    }
+                }
+                else
+                {
+                    List<string> changes = DetectUiItemChanges(prevItem, curItem);
+                    if (changes.Count > 0)
+                    {
+                        if (compact)
+                        {
+                            string chLine = curItem.CompactLine + " (changed:" + string.Join(",", changes.ToArray()) + ")";
+                            changedOut.Add(chLine);
+                            unifiedLines.Add("~ " + chLine);
+                        }
+                        else
+                        {
+                            Dictionary<string, object> chDict = CloneDict(curItem.DictCopy);
+                            chDict["changes"] = changes;
+                            changedOut.Add(chDict);
+                        }
+                    }
+                    else
+                    {
+                        unchangedCount++;
+                    }
+                }
+            }
+
+            if (prevSnap != null)
+            {
+                for (int i = 0; i < prevSnap.Items.Count; i++)
+                {
+                    UiSnapshotItem prevItem = prevSnap.Items[i];
+                    if (!curSnap.ByKey.ContainsKey(prevItem.Key))
+                    {
+                        if (compact)
+                        {
+                            removedOut.Add(prevItem.CompactLine);
+                            unifiedLines.Add("- " + prevItem.CompactLine);
+                        }
+                        else
+                        {
+                            Dictionary<string, object> remDict = CloneDict(prevItem.DictCopy);
+                            if (remDict.ContainsKey("ref"))
+                            {
+                                remDict["prev_ref"] = remDict["ref"];
+                                remDict.Remove("ref");
+                            }
+                            removedOut.Add(remDict);
+                        }
+                    }
+                }
+            }
+
+            Dictionary<string, object> res = Dict(
+                "ok", true,
+                "diff_only", true,
+                "has_baseline", hadBaseline,
+                "window", WindowEntryToDict(targetWin),
+                "total_count", curSnap.Items.Count,
+                "added_count", addedOut.Count,
+                "changed_count", changedOut.Count,
+                "removed_count", removedOut.Count,
+                "unchanged_count", unchangedCount,
+                "truncated", timedOut || curSnap.Items.Count >= maxElements,
+                "added", addedOut,
+                "changed", changedOut,
+                "removed", removedOut
+            );
+            if (compact)
+            {
+                res["compact"] = true;
+                res["lines"] = unifiedLines;
+            }
+            if (!string.IsNullOrEmpty(rootRefId))
+            {
+                res["root_ref"] = rootRefId;
+            }
+            if (isRemoteCanvas)
+            {
+                res["hint"] = GetRemoteCanvasHint(targetWin.ProcessName);
+            }
+            return ToolJson(res);
+        }
+
+        private static Dictionary<string, object> ExecuteUiInspectAutoFallback(WindowEntry targetWin, Dictionary<string, object> args, bool isRemoteCanvas)
+        {
+            bool useClientArea = isRemoteCanvas || GetBool(args, "client_area", false);
+            Rectangle fallbackRect = GetWindowTargetRect(targetWin, useClientArea);
+            if (fallbackRect.Width <= 0 || fallbackRect.Height <= 0)
+            {
+                fallbackRect = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds : SystemInformation.VirtualScreen;
+            }
+            _lastCaptureRect = fallbackRect;
+            Native.POINT cursor = GetCursorPosition();
+
+            string language = GetString(args, "language", null);
+            OcrPageResult ocrRes;
+            Size capturedBmpSize;
+            byte[] imageBytes;
+            int outWidth;
+            int outHeight;
+
+            using (Bitmap raw = CaptureScreenRegion(fallbackRect))
+            {
+                capturedBmpSize = raw.Size;
+                ocrRes = NativeOcr.RecognizeBitmap(raw, language, DefaultOcrMaxWidth);
+
+                Bitmap finalBmp = raw;
+                Bitmap resized = null;
+                try
+                {
+                    int fastMaxWidth = 960;
+                    if (raw.Width > fastMaxWidth)
+                    {
+                        outWidth = fastMaxWidth;
+                        outHeight = Math.Max(1, (int)Math.Round(raw.Height * ((double)fastMaxWidth / raw.Width)));
+                        resized = new Bitmap(outWidth, outHeight, PixelFormat.Format24bppRgb);
+                        using (Graphics rg = Graphics.FromImage(resized))
+                        {
+                            rg.CompositingQuality = CompositingQuality.HighSpeed;
+                            rg.InterpolationMode = InterpolationMode.Bilinear;
+                            rg.SmoothingMode = SmoothingMode.None;
+                            rg.PixelOffsetMode = PixelOffsetMode.Half;
+                            rg.DrawImage(raw, new Rectangle(0, 0, outWidth, outHeight));
+                        }
+                        finalBmp = resized;
+                    }
+                    else
+                    {
+                        outWidth = raw.Width;
+                        outHeight = raw.Height;
+                    }
+
+                    if (fallbackRect.Contains(cursor.X, cursor.Y))
+                    {
+                        float cx = (float)((cursor.X - fallbackRect.X) * ((double)outWidth / fallbackRect.Width));
+                        float cy = (float)((cursor.Y - fallbackRect.Y) * ((double)outHeight / fallbackRect.Height));
+                        DrawCursorOverlay(finalBmp, cx, cy);
+                    }
+
+                    imageBytes = EncodeBitmapBytes(finalBmp, false, 65);
+                }
+                finally
+                {
+                    if (resized != null)
+                    {
+                        resized.Dispose();
+                    }
+                }
+            }
+
+            Dictionary<string, object> meta = Dict(
+                "ok", true,
+                "fallback", "ocr+screenshot",
+                "fallback_reason", isRemoteCanvas ? "remote_canvas" : "no_ui_elements",
+                "window", WindowEntryToDict(targetWin),
+                "count", 0,
+                "region", RectToDict(fallbackRect),
+                "image_size", Dict("width", outWidth, "height", outHeight),
+                "scale_x", Math.Round((double)fallbackRect.Width / outWidth, 4),
+                "scale_y", Math.Round((double)fallbackRect.Height / outHeight, 4),
+                "format", "jpeg",
+                "preset", "fast",
+                "bytes", imageBytes.Length,
+                "cursor", PointToDict(cursor.X, cursor.Y)
+            );
+            if (useClientArea)
+            {
+                meta["client_area"] = true;
+            }
+            if (isRemoteCanvas)
+            {
+                meta["hint"] = GetRemoteCanvasHint(targetWin.ProcessName);
+            }
+
+            if (ocrRes != null && ocrRes.Ok)
+            {
+                List<object> compactLines = new List<object>();
+                if (ocrRes.Lines != null)
+                {
+                    for (int i = 0; i < ocrRes.Lines.Count; i++)
+                    {
+                        OcrLineResult line = ocrRes.Lines[i];
+                        Rectangle lineScreen = BitmapRectToScreen(line.Bounds, fallbackRect, capturedBmpSize);
+                        compactLines.Add(OcrLineToCompactDict(line.Text ?? "", lineScreen, fallbackRect));
+                    }
+                }
+                meta["ocr"] = Dict(
+                    "ok", true,
+                    "compact", true,
+                    "language", ocrRes.Language ?? "",
+                    "text", ocrRes.FullText ?? "",
+                    "line_count", compactLines.Count,
+                    "lines", compactLines
+                );
+            }
+            else
+            {
+                meta["ocr_error"] = (ocrRes != null && !string.IsNullOrEmpty(ocrRes.Error)) ? ocrRes.Error : "Native Windows OCR failed.";
+            }
+
+            meta["coordinate_hint"] = string.Format(
+                CultureInfo.InvariantCulture,
+                "UIA fallback returned OCR text + fast screenshot. Click matched OCR text via ocr(action='click_text') or click physical pixels (x: {0}..{1}, y: {2}..{3}) or normalized=true (0..1000).",
+                fallbackRect.X, fallbackRect.Right - 1, fallbackRect.Y, fallbackRect.Bottom - 1
+            );
+
+            List<object> content = new List<object>();
+            content.Add(Dict(
+                "type", "image",
+                "data", Convert.ToBase64String(imageBytes),
+                "mimeType", "image/jpeg"
+            ));
+            content.Add(Dict(
+                "type", "text",
+                "text", Json.Serialize(meta)
+            ));
+            return Dict("content", content, "isError", false);
         }
 
         private static bool? ParseDesiredToggleState(Dictionary<string, object> args)
@@ -2099,6 +2926,7 @@ namespace PcControlMcp
 
             Dictionary<string, object> winSel = ExtractWindowSelector(args);
             Stopwatch sw = Stopwatch.StartNew();
+            int attempt = 0;
 
             while (true)
             {
@@ -2204,7 +3032,8 @@ namespace PcControlMcp
                     return ToolJson(Dict("ok", false, "matched", false, "timed_out", true, "state", state, "elapsed_ms", (int)sw.ElapsedMilliseconds));
                 }
 
-                int sleepTime = Math.Min(pollMs, Math.Max(20, timeoutMs - (int)sw.ElapsedMilliseconds));
+                int sleepTime = GetAdaptivePollDelayMs(attempt, pollMs, timeoutMs - (int)sw.ElapsedMilliseconds);
+                attempt++;
                 if (!KillSwitch.SleepInterruptible(sleepTime))
                 {
                     return BuildKillSwitchAbortResult(Dict("matched", false, "state", state, "elapsed_ms", (int)sw.ElapsedMilliseconds));
@@ -2408,6 +3237,39 @@ namespace PcControlMcp
         {
             public AutomationElement Element;
             public int Depth;
+            public bool IsCached;
+        }
+
+        private sealed class UiFindTask
+        {
+            public Thread Worker;
+            public List<UiMatch> Results;
+            public bool DidTimeout;
+            public Exception WorkerEx;
+            public int TimeoutMs;
+        }
+
+        private static CacheRequest CreateUiCacheRequest()
+        {
+            CacheRequest req = new CacheRequest();
+            req.TreeScope = TreeScope.Element;
+            req.AutomationElementMode = AutomationElementMode.Full;
+            req.Add(AutomationElement.NameProperty);
+            req.Add(AutomationElement.ControlTypeProperty);
+            req.Add(AutomationElement.AutomationIdProperty);
+            req.Add(AutomationElement.BoundingRectangleProperty);
+            req.Add(AutomationElement.IsEnabledProperty);
+            req.Add(AutomationElement.IsOffscreenProperty);
+            req.Add(AutomationElement.IsPasswordProperty);
+            req.Add(ValuePattern.Pattern);
+            req.Add(ValuePattern.ValueProperty);
+            req.Add(TogglePattern.Pattern);
+            req.Add(TogglePattern.ToggleStateProperty);
+            req.Add(SelectionItemPattern.Pattern);
+            req.Add(SelectionItemPattern.IsSelectedProperty);
+            req.Add(ExpandCollapsePattern.Pattern);
+            req.Add(ExpandCollapsePattern.ExpandCollapseStateProperty);
+            return req;
         }
 
         private static List<UiMatch> FindUiElementsWithTimeout(
@@ -2423,9 +3285,29 @@ namespace PcControlMcp
             int timeoutMs,
             out bool timedOut)
         {
-            List<UiMatch> results = new List<UiMatch>();
-            bool didTimeout = false;
-            Exception workerEx = null;
+            return FindUiElementsWithTimeout(
+                hwnd, null, exactName, nameContains, automationId, controlTypeFilter,
+                interactiveOnly, includeOffscreen, maxDepth, maxElements, timeoutMs, out timedOut);
+        }
+
+        private static UiFindTask StartUiFindAsync(
+            IntPtr hwnd,
+            AutomationElement rootElementOverride,
+            string exactName,
+            string nameContains,
+            string automationId,
+            string controlTypeFilter,
+            bool interactiveOnly,
+            bool includeOffscreen,
+            int maxDepth,
+            int maxElements,
+            int timeoutMs)
+        {
+            UiFindTask task = new UiFindTask();
+            task.Results = new List<UiMatch>();
+            task.DidTimeout = false;
+            task.WorkerEx = null;
+            task.TimeoutMs = timeoutMs;
 
             bool hasSpecificFilter = !string.IsNullOrWhiteSpace(exactName) ||
                                      !string.IsNullOrWhiteSpace(nameContains) ||
@@ -2437,33 +3319,34 @@ namespace PcControlMcp
                 try
                 {
                     Stopwatch sw = Stopwatch.StartNew();
-                    AutomationElement root = AutomationElement.FromHandle(hwnd);
+                    AutomationElement root = rootElementOverride != null ? rootElementOverride : AutomationElement.FromHandle(hwnd);
                     if (root == null) return;
 
+                    CacheRequest cacheReq = CreateUiCacheRequest();
                     TreeWalker walker = TreeWalker.ControlViewWalker;
                     Queue<UiBfsNode> queue = new Queue<UiBfsNode>();
-                    queue.Enqueue(new UiBfsNode { Element = root, Depth = 0 });
+                    queue.Enqueue(new UiBfsNode { Element = root, Depth = 0, IsCached = false });
 
                     string normCtFilter = string.IsNullOrWhiteSpace(controlTypeFilter)
                         ? null
                         : controlTypeFilter.Trim().ToLowerInvariant().Replace("controltype.", "");
 
-                    while (queue.Count > 0 && results.Count < maxElements)
+                    while (queue.Count > 0 && task.Results.Count < maxElements)
                     {
                         if (sw.ElapsedMilliseconds >= timeoutMs)
                         {
-                            didTimeout = true;
+                            task.DidTimeout = true;
                             break;
                         }
 
                         UiBfsNode cur = queue.Dequeue();
                         if (cur.Depth > 0)
                         {
-                            UiMatch match = TryBuildUiMatch(cur.Element, exactName, nameContains, automationId, normCtFilter, interactiveOnly, includeOffscreen);
+                            UiMatch match = TryBuildUiMatch(cur.Element, cur.IsCached, exactName, nameContains, automationId, normCtFilter, interactiveOnly, includeOffscreen);
                             if (match != null)
                             {
-                                results.Add(match);
-                                if (results.Count >= maxElements)
+                                task.Results.Add(match);
+                                if (task.Results.Count >= maxElements)
                                 {
                                     break;
                                 }
@@ -2476,13 +3359,23 @@ namespace PcControlMcp
                         }
 
                         AutomationElement child = null;
+                        bool childIsCached = false;
                         try
                         {
-                            child = walker.GetFirstChild(cur.Element);
+                            child = walker.GetFirstChild(cur.Element, cacheReq);
+                            childIsCached = (child != null);
                         }
                         catch
                         {
-                            child = null;
+                            try
+                            {
+                                child = walker.GetFirstChild(cur.Element);
+                                childIsCached = false;
+                            }
+                            catch
+                            {
+                                child = null;
+                            }
                         }
 
                         int listItemCount = 0;
@@ -2491,7 +3384,7 @@ namespace PcControlMcp
                         {
                             if (sw.ElapsedMilliseconds >= timeoutMs)
                             {
-                                didTimeout = true;
+                                task.DidTimeout = true;
                                 break;
                             }
                             totalChildren++;
@@ -2501,7 +3394,16 @@ namespace PcControlMcp
                             {
                                 try
                                 {
-                                    ControlType ct = child.Current.ControlType;
+                                    ControlType ct = null;
+                                    if (childIsCached)
+                                    {
+                                        try { ct = child.Cached.ControlType; }
+                                        catch { ct = child.Current.ControlType; }
+                                    }
+                                    else
+                                    {
+                                        ct = child.Current.ControlType;
+                                    }
                                     if (ct == ControlType.ListItem || ct == ControlType.TreeItem || ct == ControlType.DataItem)
                                     {
                                         listItemCount++;
@@ -2518,43 +3420,87 @@ namespace PcControlMcp
 
                             if (enqueueChild)
                             {
-                                queue.Enqueue(new UiBfsNode { Element = child, Depth = cur.Depth + 1 });
+                                queue.Enqueue(new UiBfsNode { Element = child, Depth = cur.Depth + 1, IsCached = childIsCached });
                             }
 
+                            AutomationElement nextSibling = null;
+                            bool nextIsCached = false;
                             try
                             {
-                                child = walker.GetNextSibling(child);
+                                nextSibling = walker.GetNextSibling(child, cacheReq);
+                                nextIsCached = (nextSibling != null);
                             }
                             catch
                             {
-                                child = null;
+                                try
+                                {
+                                    nextSibling = walker.GetNextSibling(child);
+                                    nextIsCached = false;
+                                }
+                                catch
+                                {
+                                    nextSibling = null;
+                                }
                             }
+                            child = nextSibling;
+                            childIsCached = nextIsCached;
                         }
                     }
                 }
                 catch (Exception ex)
                 {
-                    workerEx = ex;
+                    task.WorkerEx = ex;
                 }
             });
 
             worker.IsBackground = true;
+            task.Worker = worker;
             worker.Start();
-            if (!worker.Join(timeoutMs + 300))
-            {
-                didTimeout = true;
-            }
-            if (workerEx != null && results.Count == 0)
-            {
-                LogError("UIA inspection error: " + workerEx.Message);
-            }
+            return task;
+        }
 
-            timedOut = didTimeout;
-            return results;
+        private static List<UiMatch> CompleteUiFindAsync(UiFindTask task, out bool timedOut)
+        {
+            if (task == null)
+            {
+                timedOut = false;
+                return new List<UiMatch>();
+            }
+            if (!task.Worker.Join(task.TimeoutMs + 300))
+            {
+                task.DidTimeout = true;
+            }
+            if (task.WorkerEx != null && task.Results.Count == 0)
+            {
+                LogError("UIA inspection error: " + task.WorkerEx.Message);
+            }
+            timedOut = task.DidTimeout;
+            return task.Results;
+        }
+
+        private static List<UiMatch> FindUiElementsWithTimeout(
+            IntPtr hwnd,
+            AutomationElement rootElementOverride,
+            string exactName,
+            string nameContains,
+            string automationId,
+            string controlTypeFilter,
+            bool interactiveOnly,
+            bool includeOffscreen,
+            int maxDepth,
+            int maxElements,
+            int timeoutMs,
+            out bool timedOut)
+        {
+            UiFindTask task = StartUiFindAsync(
+                hwnd, rootElementOverride, exactName, nameContains, automationId, controlTypeFilter,
+                interactiveOnly, includeOffscreen, maxDepth, maxElements, timeoutMs);
+            return CompleteUiFindAsync(task, out timedOut);
         }
 
         private static UiMatch TryBuildUiMatch(
             AutomationElement el,
+            bool isCached,
             string exactName,
             string nameContains,
             string automationId,
@@ -2562,60 +3508,89 @@ namespace PcControlMcp
             bool interactiveOnly,
             bool includeOffscreen)
         {
+            if (isCached)
+            {
+                try
+                {
+                    return TryBuildUiMatchWithInfo(el, el.Cached, true, exactName, nameContains, automationId, normCtFilter, interactiveOnly, includeOffscreen);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Graceful fallback to live .Current if a provider failed to populate cached properties.
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
             try
             {
-                AutomationElement.AutomationElementInformation cur = el.Current;
-                if (!includeOffscreen && cur.IsOffscreen)
-                {
-                    return null;
-                }
-
-                ControlType ct = cur.ControlType;
-                if (interactiveOnly && (ct == null || !InteractiveControlTypes.Contains(ct)))
-                {
-                    return null;
-                }
-
-                string ctName = ct != null ? ct.ProgrammaticName.Replace("ControlType.", "") : "";
-                if (normCtFilter != null && !string.Equals(ctName, normCtFilter, StringComparison.OrdinalIgnoreCase))
-                {
-                    return null;
-                }
-
-                string elName = cur.Name ?? "";
-                string elAutoId = cur.AutomationId ?? "";
-
-                if (!string.IsNullOrWhiteSpace(exactName) &&
-                    !string.Equals(elName.Trim(), exactName.Trim(), StringComparison.OrdinalIgnoreCase))
-                {
-                    return null;
-                }
-
-                if (!string.IsNullOrWhiteSpace(nameContains) &&
-                    elName.IndexOf(nameContains.Trim(), StringComparison.OrdinalIgnoreCase) < 0)
-                {
-                    return null;
-                }
-
-                if (!string.IsNullOrWhiteSpace(automationId) &&
-                    !string.Equals(elAutoId.Trim(), automationId.Trim(), StringComparison.OrdinalIgnoreCase))
-                {
-                    return null;
-                }
-
-                Rectangle bounds = ReadBoundingRect(cur);
-
-                if (interactiveOnly && bounds.IsEmpty && string.IsNullOrWhiteSpace(elName) && string.IsNullOrWhiteSpace(elAutoId))
-                {
-                    return null;
-                }
-
-                return BuildUiMatchFromElement(el, cur, bounds);
+                return TryBuildUiMatchWithInfo(el, el.Current, false, exactName, nameContains, automationId, normCtFilter, interactiveOnly, includeOffscreen);
             }
             catch
             {
                 return null;
             }
+        }
+
+        private static UiMatch TryBuildUiMatchWithInfo(
+            AutomationElement el,
+            AutomationElement.AutomationElementInformation info,
+            bool isCached,
+            string exactName,
+            string nameContains,
+            string automationId,
+            string normCtFilter,
+            bool interactiveOnly,
+            bool includeOffscreen)
+        {
+            if (!includeOffscreen && info.IsOffscreen)
+            {
+                return null;
+            }
+
+            ControlType ct = info.ControlType;
+            if (interactiveOnly && (ct == null || !InteractiveControlTypes.Contains(ct)))
+            {
+                return null;
+            }
+
+            string ctName = ct != null ? ct.ProgrammaticName.Replace("ControlType.", "") : "";
+            if (normCtFilter != null && !string.Equals(ctName, normCtFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            string elName = info.Name ?? "";
+            string elAutoId = info.AutomationId ?? "";
+
+            if (!string.IsNullOrWhiteSpace(exactName) &&
+                !string.Equals(elName.Trim(), exactName.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(nameContains) &&
+                elName.IndexOf(nameContains.Trim(), StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(automationId) &&
+                !string.Equals(elAutoId.Trim(), automationId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            Rectangle bounds = ReadBoundingRect(info);
+
+            if (interactiveOnly && bounds.IsEmpty && string.IsNullOrWhiteSpace(elName) && string.IsNullOrWhiteSpace(elAutoId))
+            {
+                return null;
+            }
+
+            return BuildUiMatchFromElement(el, info, bounds, isCached);
         }
 
         // ==================== Native Windows OCR Tool ====================
@@ -2625,6 +3600,99 @@ namespace PcControlMcp
             public string Text;
             public string LineText;
             public Rectangle ScreenBounds;
+        }
+
+        private sealed class OcrCacheEntry
+        {
+            public string Key;
+            public byte[] ThumbLuma;
+            public OcrPageResult Page;
+            public Size BmpSize;
+            public long CachedTickMs;
+        }
+
+        private static OcrPageResult CaptureAndRecognizeOcr(
+            Rectangle captureRect,
+            IntPtr printWindowHwnd,
+            string captureTarget,
+            string language,
+            int maxWidth,
+            out Size bmpSize,
+            out bool cacheHit)
+        {
+            cacheHit = false;
+            bmpSize = Size.Empty;
+
+            string normLang = string.IsNullOrWhiteSpace(language) ? "" : language.Trim().ToLowerInvariant();
+            string cacheKey = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}|{1},{2},{3},{4}|{5}|{6}|{7}",
+                captureTarget ?? "",
+                captureRect.X, captureRect.Y, captureRect.Width, captureRect.Height,
+                printWindowHwnd.ToInt64(),
+                normLang,
+                maxWidth
+            );
+
+            OcrCacheEntry cached = null;
+            long nowMs = MonotonicClock.ElapsedMilliseconds;
+            lock (OcrCacheLock)
+            {
+                if (_lastOcrCache != null &&
+                    string.Equals(_lastOcrCache.Key, cacheKey, StringComparison.Ordinal) &&
+                    (nowMs - _lastOcrCache.CachedTickMs) <= OcrCacheTtlMs)
+                {
+                    cached = _lastOcrCache;
+                }
+            }
+
+            byte[] thumbBefore = null;
+            if (cached != null && printWindowHwnd == IntPtr.Zero)
+            {
+                thumbBefore = CaptureGrayscaleThumbnail(captureRect, IntPtr.Zero);
+                if (AreThumbnailsNearlyEqual(cached.ThumbLuma, thumbBefore, 3))
+                {
+                    cacheHit = true;
+                    bmpSize = cached.BmpSize;
+                    return cached.Page;
+                }
+            }
+
+            OcrPageResult page;
+            using (Bitmap bmp = CaptureTargetBitmap(captureRect, printWindowHwnd))
+            {
+                bmpSize = bmp.Size;
+                if (printWindowHwnd == IntPtr.Zero)
+                {
+                    if (thumbBefore == null)
+                    {
+                        thumbBefore = CaptureGrayscaleThumbnail(captureRect, IntPtr.Zero);
+                    }
+                }
+                else
+                {
+                    thumbBefore = ExtractGrayscaleThumbnailFromBitmap(bmp);
+                }
+                page = NativeOcr.RecognizeBitmap(bmp, language, maxWidth);
+            }
+
+            if (page != null && page.Ok)
+            {
+                OcrCacheEntry next = new OcrCacheEntry
+                {
+                    Key = cacheKey,
+                    ThumbLuma = thumbBefore,
+                    Page = page,
+                    BmpSize = bmpSize,
+                    CachedTickMs = MonotonicClock.ElapsedMilliseconds
+                };
+                lock (OcrCacheLock)
+                {
+                    _lastOcrCache = next;
+                }
+            }
+
+            return page;
         }
 
         private static Dictionary<string, object> ExecuteOcr(Dictionary<string, object> args)
@@ -2646,11 +3714,23 @@ namespace PcControlMcp
                 return ToolError("Unknown ocr action '" + action + "'. Use 'read', 'find_text', 'click_text', 'wait_text', or 'languages'.");
             }
 
+            if (action == "click_text")
+            {
+                string obsMode;
+                string obsErr;
+                if (!TryValidateObserveAfter(args, out obsMode, out obsErr))
+                {
+                    return ToolError(obsErr);
+                }
+            }
+
             string language = GetString(args, "language", null);
+            int maxWidth = ClampInt(GetInt(args, "max_width", DefaultOcrMaxWidth), 0, 16384);
             string query = GetString(args, "text", null);
             bool exact = GetBool(args, "exact", false);
             int index = Math.Max(0, GetInt(args, "index", 0));
             bool allowProtected = GetBool(args, "allow_protected", false);
+            bool trackChange = GetBool(args, "track_change", true);
 
             if ((action == "find_text" || action == "click_text" || action == "wait_text") && string.IsNullOrWhiteSpace(query))
             {
@@ -2662,6 +3742,7 @@ namespace PcControlMcp
                 int timeoutMs = ClampInt(GetInt(args, "timeout_ms", 15000), 0, 60000);
                 int pollMs = ClampInt(GetInt(args, "poll_ms", 300), 50, 5000);
                 Stopwatch sw = Stopwatch.StartNew();
+                int attempt = 0;
 
                 while (true)
                 {
@@ -2686,20 +3767,18 @@ namespace PcControlMcp
                         {
                             return ToolJson(Dict("ok", false, "action", "wait_text", "matched", false, "timed_out", true, "query", query, "elapsed_ms", (int)sw.ElapsedMilliseconds, "error", wErr));
                         }
-                        if (!KillSwitch.SleepInterruptible(Math.Min(pollMs, Math.Max(30, timeoutMs - (int)sw.ElapsedMilliseconds))))
+                        int missSleep = GetAdaptivePollDelayMs(attempt, pollMs, timeoutMs - (int)sw.ElapsedMilliseconds);
+                        attempt++;
+                        if (!KillSwitch.SleepInterruptible(missSleep))
                         {
                             return BuildKillSwitchAbortResult(Dict("action", "wait_text", "matched", false, "query", query, "elapsed_ms", (int)sw.ElapsedMilliseconds));
                         }
                         continue;
                     }
 
-                    OcrPageResult page;
                     Size bmpSize;
-                    using (Bitmap bmp = CaptureTargetBitmap(wRect, wPrintHwnd))
-                    {
-                        bmpSize = bmp.Size;
-                        page = NativeOcr.RecognizeBitmap(bmp, language);
-                    }
+                    bool waitCacheHit;
+                    OcrPageResult page = CaptureAndRecognizeOcr(wRect, wPrintHwnd, wTarget, language, maxWidth, out bmpSize, out waitCacheHit);
 
                     if (KillSwitch.IsAborted())
                     {
@@ -2747,7 +3826,9 @@ namespace PcControlMcp
                         ));
                     }
 
-                    if (!KillSwitch.SleepInterruptible(Math.Min(pollMs, Math.Max(30, timeoutMs - (int)sw.ElapsedMilliseconds))))
+                    int waitSleep = GetAdaptivePollDelayMs(attempt, pollMs, timeoutMs - (int)sw.ElapsedMilliseconds);
+                    attempt++;
+                    if (!KillSwitch.SleepInterruptible(waitSleep))
                     {
                         return BuildKillSwitchAbortResult(Dict("action", "wait_text", "matched", false, "query", query, "elapsed_ms", (int)sw.ElapsedMilliseconds));
                     }
@@ -2768,13 +3849,9 @@ namespace PcControlMcp
                 return ToolError(targetErr);
             }
 
-            OcrPageResult ocrRes;
             Size capturedBmpSize;
-            using (Bitmap bmp = CaptureTargetBitmap(captureRect, printWindowHwnd))
-            {
-                capturedBmpSize = bmp.Size;
-                ocrRes = NativeOcr.RecognizeBitmap(bmp, language);
-            }
+            bool ocrCacheHit;
+            OcrPageResult ocrRes = CaptureAndRecognizeOcr(captureRect, printWindowHwnd, captureTarget, language, maxWidth, out capturedBmpSize, out ocrCacheHit);
 
             if (ocrRes == null || !ocrRes.Ok)
             {
@@ -2829,6 +3906,10 @@ namespace PcControlMcp
                     "line_count", lineDicts.Count,
                     "lines", lineDicts
                 );
+                if (ocrCacheHit)
+                {
+                    res["cached"] = true;
+                }
                 if (capturedWin != null)
                 {
                     res["captured_window"] = WindowEntryToDict(capturedWin);
@@ -2845,7 +3926,7 @@ namespace PcControlMcp
 
             if (action == "find_text")
             {
-                return ToolJson(Dict(
+                Dictionary<string, object> findRes = Dict(
                     "ok", true,
                     "action", "find_text",
                     "query", query,
@@ -2856,7 +3937,12 @@ namespace PcControlMcp
                     "found", foundMatches.Count > 0,
                     "count", foundMatches.Count,
                     "matches", foundDicts
-                ));
+                );
+                if (ocrCacheHit)
+                {
+                    findRes["cached"] = true;
+                }
+                return ToolJson(findRes);
             }
 
             // action == "click_text"
@@ -2877,6 +3963,8 @@ namespace PcControlMcp
             int waitAfterMs = ClampInt(GetInt(args, "wait_after_ms", 0), 0, 30000);
             bool restoreCursor = GetBool(args, "restore_cursor", false);
             bool highlight = GetBool(args, "highlight", true);
+
+            ActionDeltaBaseline deltaBase = CaptureActionDeltaBaseline(!background && trackChange, capturedWin);
 
             bool usedBackground = false;
             bool cursorRestored = false;
@@ -2934,7 +4022,7 @@ namespace PcControlMcp
             {
                 clickTextRes["cursor_restored"] = true;
             }
-            return ToolJson(clickTextRes);
+            return FinalizeActionResponse(clickTextRes, args, deltaBase, capturedWin, allowProtected, !usedBackground, usedBackground);
         }
 
         private static Rectangle BitmapRectToScreen(Rectangle bmpRect, Rectangle captureRect, Size bmpSize)
@@ -3228,6 +4316,7 @@ namespace PcControlMcp
             double lastDiffPct = 0.0;
             int framesChecked = 0;
             bool matched = false;
+            int attempt = 0;
 
             while (true)
             {
@@ -3242,7 +4331,8 @@ namespace PcControlMcp
                 }
 
                 int remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
-                int sleepMs = Math.Min(pollMs, Math.Max(20, remaining));
+                int sleepMs = GetAdaptivePollDelayMs(attempt, pollMs, remaining);
+                attempt++;
                 if (!KillSwitch.SleepInterruptible(sleepMs))
                 {
                     return BuildKillSwitchAbortResult(Dict("mode", mode, "elapsed_ms", (int)sw.ElapsedMilliseconds, "frames_checked", framesChecked, "target", captureTarget));
@@ -3352,9 +4442,354 @@ namespace PcControlMcp
             return ToolJson(summary);
         }
 
+        private static int GetAdaptivePollDelayMs(int attemptIndex, int maxPollMs, int remainingTimeoutMs)
+        {
+            int step;
+            if (attemptIndex <= 0) step = 30;
+            else if (attemptIndex == 1) step = 60;
+            else step = 120;
+
+            int capped = Math.Min(step, Math.Max(20, maxPollMs));
+            return Math.Min(capped, Math.Max(10, remainingTimeoutMs));
+        }
+
+        private static bool FastSettleWait(Rectangle rect, IntPtr printWindowHwnd, int maxWaitMs)
+        {
+            if (maxWaitMs <= 0)
+            {
+                return !KillSwitch.IsAborted();
+            }
+            Stopwatch sw = Stopwatch.StartNew();
+            int initial = Math.Min(maxWaitMs, 60);
+            if (!KillSwitch.SleepInterruptible(initial))
+            {
+                return false;
+            }
+            if (sw.ElapsedMilliseconds >= maxWaitMs)
+            {
+                return !KillSwitch.IsAborted();
+            }
+
+            byte[] prev = CaptureGrayscaleThumbnail(rect, printWindowHwnd);
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                int rem = maxWaitMs - (int)sw.ElapsedMilliseconds;
+                if (rem <= 0) break;
+                int sleepMs = Math.Min(45, rem);
+                if (!KillSwitch.SleepInterruptible(sleepMs))
+                {
+                    return false;
+                }
+                byte[] curr = CaptureGrayscaleThumbnail(rect, printWindowHwnd);
+                double diff = ComputeThumbnailDiffPercent(prev, curr);
+                prev = curr;
+                if (diff <= 0.5)
+                {
+                    break;
+                }
+            }
+            return !KillSwitch.IsAborted();
+        }
+
+        private sealed class ActionDeltaBaseline
+        {
+            public bool Active;
+            public IntPtr ForegroundHwnd;
+            public Rectangle CaptureRect;
+            public byte[] BeforeThumb;
+        }
+
+        private static Rectangle ResolveDeltaRect(WindowEntry targetWin, IntPtr fgHwnd)
+        {
+            if (targetWin != null && targetWin.Bounds.Width > 0 && targetWin.Bounds.Height > 0 && !targetWin.IsMinimized)
+            {
+                return ClampRectToVirtualScreen(targetWin.Bounds);
+            }
+            if (fgHwnd != IntPtr.Zero && Native.IsWindow(fgHwnd) && !Native.IsIconic(fgHwnd))
+            {
+                Rectangle r = ClampRectToVirtualScreen(GetVisibleWindowRect(fgHwnd));
+                if (r.Width > 0 && r.Height > 0)
+                {
+                    return r;
+                }
+            }
+            return Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds : SystemInformation.VirtualScreen;
+        }
+
+        private static ActionDeltaBaseline CaptureActionDeltaBaseline(bool trackChange, WindowEntry targetWin)
+        {
+            ActionDeltaBaseline b = new ActionDeltaBaseline();
+            b.Active = false;
+            if (!trackChange)
+            {
+                return b;
+            }
+            try
+            {
+                IntPtr fg = Native.GetForegroundWindow();
+                Rectangle rect = ResolveDeltaRect(targetWin, fg);
+                if (rect.Width > 0 && rect.Height > 0)
+                {
+                    b.Active = true;
+                    b.ForegroundHwnd = fg;
+                    b.CaptureRect = rect;
+                    b.BeforeThumb = CaptureGrayscaleThumbnail(rect, IntPtr.Zero);
+                }
+            }
+            catch
+            {
+                b.Active = false;
+            }
+            return b;
+        }
+
+        private static bool TryValidateObserveAfter(Dictionary<string, object> args, out string mode, out string errorMsg)
+        {
+            mode = (GetString(args, "observe_after", "none") ?? "none").Trim().ToLowerInvariant();
+            errorMsg = null;
+            if (string.IsNullOrEmpty(mode))
+            {
+                mode = "none";
+                return true;
+            }
+            if (mode == "none" || mode == "screenshot" || mode == "annotated" || mode == "ocr" || mode == "ui")
+            {
+                return true;
+            }
+            errorMsg = "Invalid observe_after '" + mode + "'. Use 'none', 'screenshot', 'annotated', 'ocr', or 'ui'.";
+            return false;
+        }
+
+        private static Dictionary<string, object> FinalizeActionResponse(
+            Dictionary<string, object> payload,
+            Dictionary<string, object> args,
+            ActionDeltaBaseline deltaBase,
+            WindowEntry targetWin,
+            bool allowProtected,
+            bool isForegroundAction,
+            bool preferTargetWindow)
+        {
+            string observeAfter = (GetString(args, "observe_after", "none") ?? "none").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(observeAfter)) observeAfter = "none";
+            int observeSettleMs = ClampInt(GetInt(args, "observe_settle_ms", 180), 0, 5000);
+
+            if (observeAfter != "none" && observeSettleMs > 0)
+            {
+                IntPtr fgNow = Native.GetForegroundWindow();
+                Rectangle settleRect = ResolveDeltaRect(preferTargetWindow ? targetWin : null, fgNow);
+                if (!FastSettleWait(settleRect, IntPtr.Zero, observeSettleMs))
+                {
+                    return BuildKillSwitchAbortResult(payload);
+                }
+            }
+
+            if (deltaBase != null && deltaBase.Active && isForegroundAction)
+            {
+                try
+                {
+                    IntPtr fgAfter = Native.GetForegroundWindow();
+                    bool activeWinChanged = (fgAfter != deltaBase.ForegroundHwnd);
+                    byte[] afterThumb = CaptureGrayscaleThumbnail(deltaBase.CaptureRect, IntPtr.Zero);
+                    double diffPct = ComputeThumbnailDiffPercent(deltaBase.BeforeThumb, afterThumb);
+                    bool visualChanged = activeWinChanged || diffPct >= ActionDeltaChangedThresholdPct;
+
+                    payload["visual_changed"] = visualChanged;
+                    payload["diff_pct"] = Math.Round(diffPct, 2);
+                    payload["active_window_changed"] = activeWinChanged;
+                    if (activeWinChanged)
+                    {
+                        payload["active_window"] = GetActiveWindowInfo();
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (observeAfter == "none")
+            {
+                return ToolJson(payload);
+            }
+
+            payload["observe_after"] = observeAfter;
+
+            bool useSpecificWindow = preferTargetWindow && targetWin != null && Native.IsWindow(targetWin.Hwnd) && !Native.IsIconic(targetWin.Hwnd);
+            IntPtr fgObserve = Native.GetForegroundWindow();
+            bool hasForeground = (fgObserve != IntPtr.Zero && GetWindowEntry(fgObserve) != null);
+            bool clientArea = GetBool(args, "client_area", false);
+
+            if (observeAfter == "screenshot" || observeAfter == "annotated")
+            {
+                Dictionary<string, object> shotOpts = new Dictionary<string, object>();
+                shotOpts["preset"] = "fast";
+                shotOpts["allow_protected"] = allowProtected;
+                if (observeAfter == "annotated")
+                {
+                    shotOpts["annotate_ui"] = true;
+                }
+                if (useSpecificWindow)
+                {
+                    shotOpts["window"] = Dict("hwnd", targetWin.Hwnd.ToInt64());
+                    if (clientArea) shotOpts["client_area"] = true;
+                }
+                else if (hasForeground)
+                {
+                    shotOpts["active_window"] = true;
+                    if (clientArea) shotOpts["client_area"] = true;
+                }
+
+                Dictionary<string, object> shotResp = ExecuteTakeScreenshot(shotOpts);
+                bool shotErr = GetBool(shotResp, "isError", false);
+                if (!shotErr)
+                {
+                    List<object> shotContent = shotResp["content"] as List<object>;
+                    if (shotContent != null && shotContent.Count >= 2)
+                    {
+                        Dictionary<string, object> textPart = shotContent[1] as Dictionary<string, object>;
+                        if (textPart != null && textPart.ContainsKey("text"))
+                        {
+                            try { payload["observation"] = Json.Deserialize<Dictionary<string, object>>((string)textPart["text"]); } catch { }
+                        }
+                        List<object> combined = new List<object>();
+                        combined.Add(shotContent[0]);
+                        combined.Add(Dict("type", "text", "text", Json.Serialize(payload)));
+                        return Dict("content", combined, "isError", false);
+                    }
+                }
+                payload["observation_error"] = ExtractToolTextPayload(shotResp);
+                return ToolJson(payload);
+            }
+
+            if (observeAfter == "ocr")
+            {
+                Dictionary<string, object> ocrOpts = new Dictionary<string, object>();
+                ocrOpts["action"] = "read";
+                ocrOpts["compact"] = true;
+                ocrOpts["allow_protected"] = allowProtected;
+                if (useSpecificWindow)
+                {
+                    ocrOpts["window"] = Dict("hwnd", targetWin.Hwnd.ToInt64());
+                    if (clientArea) ocrOpts["client_area"] = true;
+                }
+                else if (hasForeground)
+                {
+                    ocrOpts["active_window"] = true;
+                    if (clientArea) ocrOpts["client_area"] = true;
+                }
+
+                Dictionary<string, object> ocrResp = ExecuteOcr(ocrOpts);
+                if (!GetBool(ocrResp, "isError", false))
+                {
+                    payload["observation"] = ExtractToolTextPayload(ocrResp);
+                }
+                else
+                {
+                    payload["observation_error"] = ExtractToolTextPayload(ocrResp);
+                }
+                return ToolJson(payload);
+            }
+
+            if (observeAfter == "ui")
+            {
+                Dictionary<string, object> uiOpts = new Dictionary<string, object>();
+                uiOpts["action"] = "inspect";
+                uiOpts["compact"] = true;
+                uiOpts["interactive_only"] = true;
+                uiOpts["timeout_ms"] = 1500;
+                uiOpts["allow_protected"] = allowProtected;
+                if (useSpecificWindow)
+                {
+                    uiOpts["hwnd"] = targetWin.Hwnd.ToInt64();
+                }
+
+                Dictionary<string, object> uiResp = ExecuteUi(uiOpts);
+                if (!GetBool(uiResp, "isError", false))
+                {
+                    payload["observation"] = ExtractToolTextPayload(uiResp);
+                }
+                else
+                {
+                    payload["observation_error"] = ExtractToolTextPayload(uiResp);
+                }
+                return ToolJson(payload);
+            }
+
+            return ToolJson(payload);
+        }
+
         private static byte[] CaptureGrayscaleThumbnail(Rectangle captureRect, IntPtr printWindowHwnd)
         {
-            using (Bitmap raw = CaptureTargetBitmap(captureRect, printWindowHwnd))
+            if (captureRect.Width <= 0 || captureRect.Height <= 0)
+            {
+                return new byte[DiffThumbWidth * DiffThumbHeight];
+            }
+
+            using (Bitmap thumb = new Bitmap(DiffThumbWidth, DiffThumbHeight, PixelFormat.Format24bppRgb))
+            {
+                bool stretched = false;
+                if (printWindowHwnd == IntPtr.Zero)
+                {
+                    IntPtr screenDc = IntPtr.Zero;
+                    try
+                    {
+                        screenDc = Native.GetDC(IntPtr.Zero);
+                        if (screenDc != IntPtr.Zero)
+                        {
+                            using (Graphics g = Graphics.FromImage(thumb))
+                            {
+                                IntPtr destDc = g.GetHdc();
+                                try
+                                {
+                                    Native.SetStretchBltMode(destDc, Native.HALFTONE);
+                                    Native.SetBrushOrgEx(destDc, 0, 0, IntPtr.Zero);
+                                    stretched = Native.StretchBlt(
+                                        destDc, 0, 0, DiffThumbWidth, DiffThumbHeight,
+                                        screenDc, captureRect.X, captureRect.Y, captureRect.Width, captureRect.Height,
+                                        Native.SRCCOPY | Native.CAPTUREBLT
+                                    );
+                                }
+                                finally
+                                {
+                                    g.ReleaseHdc(destDc);
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        stretched = false;
+                    }
+                    finally
+                    {
+                        if (screenDc != IntPtr.Zero)
+                        {
+                            Native.ReleaseDC(IntPtr.Zero, screenDc);
+                        }
+                    }
+                }
+
+                if (!stretched)
+                {
+                    using (Bitmap raw = CaptureTargetBitmap(captureRect, printWindowHwnd))
+                    using (Graphics g = Graphics.FromImage(thumb))
+                    {
+                        g.InterpolationMode = InterpolationMode.Bilinear;
+                        g.CompositingQuality = CompositingQuality.HighSpeed;
+                        g.SmoothingMode = SmoothingMode.None;
+                        g.DrawImage(raw, new Rectangle(0, 0, DiffThumbWidth, DiffThumbHeight));
+                    }
+                }
+
+                return ExtractLumaFrom24bppThumb(thumb);
+            }
+        }
+
+        private static byte[] ExtractGrayscaleThumbnailFromBitmap(Bitmap raw)
+        {
+            if (raw == null || raw.Width <= 0 || raw.Height <= 0)
+            {
+                return new byte[DiffThumbWidth * DiffThumbHeight];
+            }
             using (Bitmap thumb = new Bitmap(DiffThumbWidth, DiffThumbHeight, PixelFormat.Format24bppRgb))
             {
                 using (Graphics g = Graphics.FromImage(thumb))
@@ -3364,34 +4799,56 @@ namespace PcControlMcp
                     g.SmoothingMode = SmoothingMode.None;
                     g.DrawImage(raw, new Rectangle(0, 0, DiffThumbWidth, DiffThumbHeight));
                 }
+                return ExtractLumaFrom24bppThumb(thumb);
+            }
+        }
 
-                byte[] luma = new byte[DiffThumbWidth * DiffThumbHeight];
-                BitmapData bd = thumb.LockBits(new Rectangle(0, 0, DiffThumbWidth, DiffThumbHeight), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-                try
+        private static byte[] ExtractLumaFrom24bppThumb(Bitmap thumb)
+        {
+            byte[] luma = new byte[DiffThumbWidth * DiffThumbHeight];
+            BitmapData bd = thumb.LockBits(new Rectangle(0, 0, DiffThumbWidth, DiffThumbHeight), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                int stride = Math.Abs(bd.Stride);
+                byte[] pixels = new byte[stride * DiffThumbHeight];
+                Marshal.Copy(bd.Scan0, pixels, 0, pixels.Length);
+                int idx = 0;
+                for (int y = 0; y < DiffThumbHeight; y++)
                 {
-                    int stride = Math.Abs(bd.Stride);
-                    byte[] pixels = new byte[stride * DiffThumbHeight];
-                    Marshal.Copy(bd.Scan0, pixels, 0, pixels.Length);
-                    int idx = 0;
-                    for (int y = 0; y < DiffThumbHeight; y++)
+                    int rowOffset = y * stride;
+                    for (int x = 0; x < DiffThumbWidth; x++)
                     {
-                        int rowOffset = y * stride;
-                        for (int x = 0; x < DiffThumbWidth; x++)
-                        {
-                            int p = rowOffset + x * 3;
-                            int b = pixels[p];
-                            int gVal = pixels[p + 1];
-                            int r = pixels[p + 2];
-                            luma[idx++] = (byte)((b * 29 + gVal * 150 + r * 77) >> 8);
-                        }
+                        int p = rowOffset + x * 3;
+                        int b = pixels[p];
+                        int gVal = pixels[p + 1];
+                        int r = pixels[p + 2];
+                        luma[idx++] = (byte)((b * 29 + gVal * 150 + r * 77) >> 8);
                     }
                 }
-                finally
-                {
-                    thumb.UnlockBits(bd);
-                }
-                return luma;
             }
+            finally
+            {
+                thumb.UnlockBits(bd);
+            }
+            return luma;
+        }
+
+        private static bool AreThumbnailsNearlyEqual(byte[] a, byte[] b, int maxPixelDelta)
+        {
+            if (a == null || b == null || a.Length == 0 || a.Length != b.Length)
+            {
+                return false;
+            }
+            for (int i = 0; i < a.Length; i++)
+            {
+                int diff = a[i] - b[i];
+                if (diff < 0) diff = -diff;
+                if (diff > maxPixelDelta)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static double ComputeThumbnailDiffPercent(byte[] a, byte[] b)
@@ -3599,7 +5056,10 @@ namespace PcControlMcp
             bool hasTopAllowProtected = args.ContainsKey("allow_protected") && args["allow_protected"] != null;
             bool topAllowProtected = GetBool(args, "allow_protected", false);
             int defaultDelayMs = ClampInt(GetInt(args, "default_delay_ms", 0), 0, 5000);
+            int settleBeforeObserveMs = ClampInt(GetInt(args, "settle_before_observe_ms", 0), 0, 5000);
             bool screenshotAfter = GetBool(args, "screenshot_after", false);
+            bool uiAfter = GetBool(args, "ui_after", false);
+            bool ocrAfter = GetBool(args, "ocr_after", false);
             Dictionary<string, object> screenshotOpts = GetDict(args, "screenshot_options") ?? new Dictionary<string, object>();
 
             List<object> stepResults = new List<object>();
@@ -3637,6 +5097,16 @@ namespace PcControlMcp
 
                 Dictionary<string, object> step = actions[i];
                 string stepType = (GetString(step, "type", "") ?? "").Trim().ToLowerInvariant();
+                bool isOptional = GetBool(step, "optional", false);
+                int retryMs = ClampInt(GetInt(step, "retry_ms", 0), 0, 15000);
+                bool retrySupported = stepType == "ui_click" || stepType == "ui_set_text" ||
+                                      stepType == "ui_select" || stepType == "ui_toggle" ||
+                                      stepType == "ocr_click" || stepType == "ocr_find";
+                if (!retrySupported)
+                {
+                    retryMs = 0;
+                }
+
                 Dictionary<string, object> stepArgs = step;
                 bool clonedStep = false;
 
@@ -3670,15 +5140,89 @@ namespace PcControlMcp
                 }
 
                 long moveSeqBefore = _programmaticMoveSeq;
-                Dictionary<string, object> toolResp;
+                Dictionary<string, object> toolResp = null;
+                bool isErr = false;
+                object parsedPayload = null;
+                Dictionary<string, object> payloadDict = null;
+                int attempts = 0;
+                Stopwatch retrySw = retryMs > 0 ? Stopwatch.StartNew() : null;
+                bool stepAborted = false;
 
-                try
+                while (true)
                 {
-                    toolResp = DispatchBatchAction(stepType, stepArgs);
-                }
-                catch (Exception ex)
-                {
-                    toolResp = ToolError(ex.Message);
+                    attempts++;
+                    Dictionary<string, object> attemptArgs = stepArgs;
+                    if (retryMs > 0 && (stepType == "ui_click" || stepType == "ui_set_text" || stepType == "ui_select" || stepType == "ui_toggle"))
+                    {
+                        int remRetry = Math.Max(200, retryMs - (int)retrySw.ElapsedMilliseconds);
+                        int existingTimeout = GetInt(stepArgs, "timeout_ms", 1200);
+                        int attemptTimeout = ClampInt(Math.Min(existingTimeout, remRetry), 200, 1200);
+                        attemptArgs = CloneDict(stepArgs);
+                        attemptArgs["timeout_ms"] = attemptTimeout;
+                    }
+
+                    try
+                    {
+                        toolResp = DispatchBatchAction(stepType, attemptArgs);
+                    }
+                    catch (Exception ex)
+                    {
+                        toolResp = ToolError(ex.Message);
+                    }
+
+                    isErr = GetBool(toolResp, "isError", false);
+                    parsedPayload = ExtractToolTextPayload(toolResp);
+                    payloadDict = parsedPayload as Dictionary<string, object>;
+
+                    if ((payloadDict != null && GetBool(payloadDict, "aborted_by_user", false)) || KillSwitch.IsAborted())
+                    {
+                        stepAborted = true;
+                        break;
+                    }
+
+                    bool stepMatched = !isErr;
+                    if (stepMatched && stepType == "ocr_find")
+                    {
+                        stepMatched = (payloadDict != null && GetBool(payloadDict, "found", false));
+                    }
+
+                    if (stepMatched || retryMs <= 0)
+                    {
+                        break;
+                    }
+
+                    string errStr = parsedPayload as string;
+                    if (!string.IsNullOrEmpty(errStr) &&
+                        (errStr.IndexOf("allow_protected", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         errStr.IndexOf("protected app", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        break;
+                    }
+
+                    if (retrySw.ElapsedMilliseconds >= retryMs)
+                    {
+                        break;
+                    }
+
+                    if (failsafe)
+                    {
+                        string fsRetryReason;
+                        if (CheckUserFailsafe(hadAutomatedMouseStep, out fsRetryReason))
+                        {
+                            KillSwitch.ReleaseAllHeldInputs();
+                            abortedByUser = true;
+                            abortReason = fsRetryReason;
+                            stepAborted = true;
+                            break;
+                        }
+                    }
+
+                    int sleepRetry = GetAdaptivePollDelayMs(attempts - 1, 120, retryMs - (int)retrySw.ElapsedMilliseconds);
+                    if (!KillSwitch.SleepInterruptible(sleepRetry))
+                    {
+                        stepAborted = true;
+                        break;
+                    }
                 }
 
                 if (_programmaticMoveSeq > moveSeqBefore)
@@ -3686,38 +5230,59 @@ namespace PcControlMcp
                     hadAutomatedMouseStep = true;
                 }
 
-                bool isErr = GetBool(toolResp, "isError", false);
-                object parsedPayload = ExtractToolTextPayload(toolResp);
+                bool logicalFailure = isErr || (payloadDict != null && payloadDict.ContainsKey("ok") && !GetBool(payloadDict, "ok", true));
 
                 Dictionary<string, object> entry = new Dictionary<string, object>();
                 entry["index"] = i;
                 entry["type"] = stepType;
-                entry["ok"] = !isErr;
-                entry["result"] = parsedPayload;
-                stepResults.Add(entry);
-
-                Dictionary<string, object> payloadDict = parsedPayload as Dictionary<string, object>;
-                if ((payloadDict != null && GetBool(payloadDict, "aborted_by_user", false)) || KillSwitch.IsAborted())
+                if (attempts > 1)
                 {
+                    entry["attempts"] = attempts;
+                    entry["retry_elapsed_ms"] = (int)retrySw.ElapsedMilliseconds;
+                }
+
+                if (stepAborted || (payloadDict != null && GetBool(payloadDict, "aborted_by_user", false)) || KillSwitch.IsAborted())
+                {
+                    entry["ok"] = false;
+                    entry["result"] = parsedPayload;
+                    stepResults.Add(entry);
                     KillSwitch.ReleaseAllHeldInputs();
                     abortedByUser = true;
-                    abortReason = (payloadDict != null ? GetString(payloadDict, "abort_reason", null) : null)
-                        ?? (!string.IsNullOrEmpty(KillSwitch.AbortReason) ? KillSwitch.AbortReason : "User failsafe triggered during action.");
+                    if (string.IsNullOrEmpty(abortReason))
+                    {
+                        abortReason = (payloadDict != null ? GetString(payloadDict, "abort_reason", null) : null)
+                            ?? (!string.IsNullOrEmpty(KillSwitch.AbortReason) ? KillSwitch.AbortReason : "User failsafe triggered during action.");
+                    }
                     hadError = true;
                     break;
                 }
 
-                if (isErr)
+                if (logicalFailure && isOptional)
                 {
-                    hadError = true;
-                    if (stopOnError)
-                    {
-                        break;
-                    }
+                    entry["ok"] = true;
+                    entry["skipped_optional"] = true;
+                    entry["result"] = parsedPayload;
+                    stepResults.Add(entry);
+                    completed++;
                 }
                 else
                 {
-                    completed++;
+                    entry["ok"] = !isErr;
+                    entry["result"] = parsedPayload;
+                    stepResults.Add(entry);
+
+                    if (isErr)
+                    {
+                        hadError = true;
+                        if (stopOnError)
+                        {
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        completed++;
+                    }
                 }
 
                 if (defaultDelayMs > 0 && i < actions.Count - 1)
@@ -3746,6 +5311,100 @@ namespace PcControlMcp
             }
             summary["active_window"] = GetActiveWindowInfo();
             summary["steps"] = stepResults;
+
+            bool wantsObserve = (screenshotAfter || uiAfter || ocrAfter) && !abortedByUser;
+            if (wantsObserve && settleBeforeObserveMs > 0)
+            {
+                Stopwatch settleSw = Stopwatch.StartNew();
+                IntPtr fgSettle = Native.GetForegroundWindow();
+                Rectangle settleRect = ResolveDeltaRect(null, fgSettle);
+                if (!FastSettleWait(settleRect, IntPtr.Zero, settleBeforeObserveMs))
+                {
+                    KillSwitch.ReleaseAllHeldInputs();
+                    abortedByUser = true;
+                    abortReason = !string.IsNullOrEmpty(KillSwitch.AbortReason)
+                        ? KillSwitch.AbortReason
+                        : ("Aborted by user kill-switch (" + KillSwitch.HotkeyLabel + ").");
+                    summary["ok"] = false;
+                    summary["aborted_by_user"] = true;
+                    summary["abort_reason"] = abortReason;
+                    return Dict("content", new List<object> { Dict("type", "text", "text", Json.Serialize(summary)) }, "isError", true);
+                }
+                summary["settle_ms"] = (int)settleSw.ElapsedMilliseconds;
+                summary["active_window"] = GetActiveWindowInfo();
+            }
+
+            if (uiAfter && !abortedByUser)
+            {
+                Dictionary<string, object> uiOpts = Dict(
+                    "action", "inspect",
+                    "compact", true,
+                    "interactive_only", true,
+                    "timeout_ms", 1500
+                );
+                if (hasTopAllowProtected)
+                {
+                    uiOpts["allow_protected"] = topAllowProtected;
+                }
+                if (screenshotOpts.ContainsKey("window") && screenshotOpts["window"] != null)
+                {
+                    uiOpts["window"] = screenshotOpts["window"];
+                }
+                Dictionary<string, object> uiResp = ExecuteUi(uiOpts);
+                if (!GetBool(uiResp, "isError", false))
+                {
+                    summary["ui"] = ExtractToolTextPayload(uiResp);
+                }
+                else
+                {
+                    summary["ui_error"] = ExtractToolTextPayload(uiResp);
+                }
+            }
+
+            if (ocrAfter && !abortedByUser)
+            {
+                Dictionary<string, object> ocrOpts = Dict(
+                    "action", "read",
+                    "compact", true
+                );
+                if (hasTopAllowProtected)
+                {
+                    ocrOpts["allow_protected"] = topAllowProtected;
+                }
+                if (screenshotOpts.ContainsKey("region") && screenshotOpts["region"] != null)
+                {
+                    ocrOpts["region"] = screenshotOpts["region"];
+                }
+                else if (screenshotOpts.ContainsKey("window") && screenshotOpts["window"] != null)
+                {
+                    ocrOpts["window"] = screenshotOpts["window"];
+                }
+                else if (screenshotOpts.ContainsKey("monitor") && screenshotOpts["monitor"] != null)
+                {
+                    ocrOpts["monitor"] = screenshotOpts["monitor"];
+                }
+                else
+                {
+                    IntPtr fgOcr = Native.GetForegroundWindow();
+                    if (fgOcr != IntPtr.Zero && GetWindowEntry(fgOcr) != null)
+                    {
+                        ocrOpts["active_window"] = true;
+                    }
+                }
+                if (screenshotOpts.ContainsKey("client_area") && screenshotOpts["client_area"] != null)
+                {
+                    ocrOpts["client_area"] = screenshotOpts["client_area"];
+                }
+                Dictionary<string, object> ocrResp = ExecuteOcr(ocrOpts);
+                if (!GetBool(ocrResp, "isError", false))
+                {
+                    summary["ocr"] = ExtractToolTextPayload(ocrResp);
+                }
+                else
+                {
+                    summary["ocr_error"] = ExtractToolTextPayload(ocrResp);
+                }
+            }
 
             if (screenshotAfter && !abortedByUser)
             {
@@ -4054,9 +5713,10 @@ namespace PcControlMcp
                 }
                 if (focusFirst)
                 {
-                    FocusWindowHandle(capturedWin.Hwnd);
-                    Thread.Sleep(60);
-                    capturedWin = GetWindowEntry(capturedWin.Hwnd) ?? capturedWin;
+                    if (FocusWindowIfNeeded(capturedWin.Hwnd, 60))
+                    {
+                        capturedWin = GetWindowEntry(capturedWin.Hwnd) ?? capturedWin;
+                    }
                 }
                 captureRect = GetWindowTargetRect(capturedWin, clientArea);
                 if (captureRect.Width <= 0 || captureRect.Height <= 0)
@@ -4139,6 +5799,264 @@ namespace PcControlMcp
             return (printWindowHwnd != IntPtr.Zero ? CaptureWindowWithPrintWindow(printWindowHwnd, captureRect) : null) ?? CaptureScreenRegion(captureRect);
         }
 
+        private sealed class ScreenshotFrameSnapshot
+        {
+            public int RawWidth;
+            public int RawHeight;
+            public int GridWidth;
+            public int GridHeight;
+            public byte[] MinLuma;
+            public byte[] MaxLuma;
+            public long CapturedTickMs;
+        }
+
+        private static ScreenshotFrameSnapshot ComputeFrameFingerprint(Bitmap bmp)
+        {
+            int w = bmp.Width;
+            int h = bmp.Height;
+            int gridW = Math.Min(160, w);
+            int gridH = Math.Min(90, h);
+            int cellCount = gridW * gridH;
+            byte[] minLuma = new byte[cellCount];
+            byte[] maxLuma = new byte[cellCount];
+            for (int i = 0; i < cellCount; i++)
+            {
+                minLuma[i] = 255;
+                maxLuma[i] = 0;
+            }
+
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                int stride = Math.Abs(bd.Stride);
+                byte[] pixels = new byte[stride * h];
+                Marshal.Copy(bd.Scan0, pixels, 0, pixels.Length);
+
+                int stepY = h > 360 ? 2 : 1;
+                int stepX = w > 640 ? 2 : 1;
+                for (int y = 0; y < h; y += stepY)
+                {
+                    int gy = (int)(((long)y * gridH) / h);
+                    if (gy >= gridH) gy = gridH - 1;
+                    int cellRow = gy * gridW;
+                    int rowOff = y * stride;
+                    for (int x = 0; x < w; x += stepX)
+                    {
+                        int gx = (int)(((long)x * gridW) / w);
+                        if (gx >= gridW) gx = gridW - 1;
+                        int p = rowOff + x * 3;
+                        byte luma = (byte)((pixels[p] * 29 + pixels[p + 1] * 150 + pixels[p + 2] * 77) >> 8);
+                        int cIdx = cellRow + gx;
+                        if (luma < minLuma[cIdx]) minLuma[cIdx] = luma;
+                        if (luma > maxLuma[cIdx]) maxLuma[cIdx] = luma;
+                    }
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(bd);
+            }
+
+            return new ScreenshotFrameSnapshot
+            {
+                RawWidth = w,
+                RawHeight = h,
+                GridWidth = gridW,
+                GridHeight = gridH,
+                MinLuma = minLuma,
+                MaxLuma = maxLuma,
+                CapturedTickMs = MonotonicClock.ElapsedMilliseconds
+            };
+        }
+
+        private static ScreenshotFrameSnapshot SwapFrameSnapshot(string key, ScreenshotFrameSnapshot next)
+        {
+            lock (FrameCacheLock)
+            {
+                ScreenshotFrameSnapshot prev;
+                FrameCache.TryGetValue(key, out prev);
+                if (FrameCache.Count >= 8 && !FrameCache.ContainsKey(key))
+                {
+                    string oldestKey = null;
+                    long oldestTick = long.MaxValue;
+                    foreach (KeyValuePair<string, ScreenshotFrameSnapshot> kv in FrameCache)
+                    {
+                        if (kv.Value.CapturedTickMs < oldestTick)
+                        {
+                            oldestTick = kv.Value.CapturedTickMs;
+                            oldestKey = kv.Key;
+                        }
+                    }
+                    if (oldestKey != null)
+                    {
+                        FrameCache.Remove(oldestKey);
+                    }
+                }
+                FrameCache[key] = next;
+                return prev;
+            }
+        }
+
+        private static bool TryComputeChangedCropRect(
+            ScreenshotFrameSnapshot prev,
+            ScreenshotFrameSnapshot curr,
+            out Rectangle cropLocal,
+            out double changedAreaPct,
+            out bool hadAnyChange)
+        {
+            cropLocal = Rectangle.Empty;
+            changedAreaPct = 0.0;
+            hadAnyChange = false;
+
+            if (prev == null || curr == null ||
+                prev.RawWidth != curr.RawWidth || prev.RawHeight != curr.RawHeight ||
+                prev.GridWidth != curr.GridWidth || prev.GridHeight != curr.GridHeight ||
+                curr.RawWidth <= 0 || curr.RawHeight <= 0)
+            {
+                return false;
+            }
+
+            int gw = curr.GridWidth;
+            int gh = curr.GridHeight;
+            int minGX = gw;
+            int minGY = gh;
+            int maxGX = -1;
+            int maxGY = -1;
+            int changedCells = 0;
+
+            for (int gy = 0; gy < gh; gy++)
+            {
+                int row = gy * gw;
+                for (int gx = 0; gx < gw; gx++)
+                {
+                    int idx = row + gx;
+                    int dMin = curr.MinLuma[idx] - prev.MinLuma[idx];
+                    if (dMin < 0) dMin = -dMin;
+                    int dMax = curr.MaxLuma[idx] - prev.MaxLuma[idx];
+                    if (dMax < 0) dMax = -dMax;
+                    if (dMin > 14 || dMax > 14)
+                    {
+                        changedCells++;
+                        if (gx < minGX) minGX = gx;
+                        if (gx > maxGX) maxGX = gx;
+                        if (gy < minGY) minGY = gy;
+                        if (gy > maxGY) maxGY = gy;
+                    }
+                }
+            }
+
+            if (changedCells == 0 || maxGX < minGX || maxGY < minGY)
+            {
+                return false;
+            }
+
+            hadAnyChange = true;
+            int w = curr.RawWidth;
+            int h = curr.RawHeight;
+            int pxLeft = (int)Math.Floor(((double)minGX * w) / gw);
+            int pxTop = (int)Math.Floor(((double)minGY * h) / gh);
+            int pxRight = (int)Math.Ceiling(((double)(maxGX + 1) * w) / gw);
+            int pxBottom = (int)Math.Ceiling(((double)(maxGY + 1) * h) / gh);
+
+            int cropX = ClampInt(pxLeft - 16, 0, w - 1);
+            int cropY = ClampInt(pxTop - 16, 0, h - 1);
+            int cropRight = ClampInt(pxRight + 16, cropX + 1, w);
+            int cropBottom = ClampInt(pxBottom + 16, cropY + 1, h);
+            int cropW = Math.Max(1, cropRight - cropX);
+            int cropH = Math.Max(1, cropBottom - cropY);
+
+            double areaRatio = ((double)cropW * (double)cropH) / ((double)w * (double)h);
+            changedAreaPct = areaRatio * 100.0;
+            if (areaRatio > 0.85)
+            {
+                return false;
+            }
+
+            cropLocal = new Rectangle(cropX, cropY, cropW, cropH);
+            return true;
+        }
+
+        private static void ApplyGrayscaleInPlace(Bitmap bmp)
+        {
+            if (bmp == null || bmp.Width <= 0 || bmp.Height <= 0)
+            {
+                return;
+            }
+            if (bmp.PixelFormat == PixelFormat.Format24bppRgb)
+            {
+                int w = bmp.Width;
+                int h = bmp.Height;
+                BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
+                try
+                {
+                    int stride = Math.Abs(bd.Stride);
+                    byte[] pixels = new byte[stride * h];
+                    Marshal.Copy(bd.Scan0, pixels, 0, pixels.Length);
+                    for (int y = 0; y < h; y++)
+                    {
+                        int rowOff = y * stride;
+                        for (int x = 0; x < w; x++)
+                        {
+                            int p = rowOff + x * 3;
+                            byte gray = (byte)((pixels[p] * 29 + pixels[p + 1] * 150 + pixels[p + 2] * 77) >> 8);
+                            pixels[p] = gray;
+                            pixels[p + 1] = gray;
+                            pixels[p + 2] = gray;
+                        }
+                    }
+                    Marshal.Copy(pixels, 0, bd.Scan0, pixels.Length);
+                }
+                finally
+                {
+                    bmp.UnlockBits(bd);
+                }
+                return;
+            }
+
+            using (Graphics g = Graphics.FromImage(bmp))
+            using (ImageAttributes ia = new ImageAttributes())
+            {
+                ColorMatrix cm = new ColorMatrix(new float[][]
+                {
+                    new float[] { 0.299f, 0.299f, 0.299f, 0f, 0f },
+                    new float[] { 0.587f, 0.587f, 0.587f, 0f, 0f },
+                    new float[] { 0.114f, 0.114f, 0.114f, 0f, 0f },
+                    new float[] { 0f,     0f,     0f,     1f, 0f },
+                    new float[] { 0f,     0f,     0f,     0f, 1f }
+                });
+                ia.SetColorMatrix(cm);
+                g.DrawImage(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height), 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, ia);
+            }
+        }
+
+        private static byte[] EncodeBitmapBytes(Bitmap bmp, bool isPng, int quality)
+        {
+            using (MemoryStream ms = new MemoryStream())
+            {
+                if (isPng)
+                {
+                    bmp.Save(ms, ImageFormat.Png);
+                }
+                else
+                {
+                    ImageCodecInfo jpegCodec = GetJpegCodec();
+                    if (jpegCodec != null)
+                    {
+                        using (EncoderParameters ep = new EncoderParameters(1))
+                        {
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                            bmp.Save(ms, jpegCodec, ep);
+                        }
+                    }
+                    else
+                    {
+                        bmp.Save(ms, ImageFormat.Jpeg);
+                    }
+                }
+                return ms.ToArray();
+            }
+        }
+
         private static Dictionary<string, object> ExecuteTakeScreenshot(Dictionary<string, object> args)
         {
             int waitMs = ClampInt(GetInt(args, "wait_ms", 0), 0, 30000);
@@ -4147,9 +6065,43 @@ namespace PcControlMcp
                 return BuildKillSwitchAbortResult(null);
             }
 
-            int maxWidth = GetInt(args, "max_width", 1280);
-            string format = (GetString(args, "format", "jpeg") ?? "jpeg").Trim().ToLowerInvariant();
-            int quality = ClampInt(GetInt(args, "quality", 80), 1, 100);
+            string preset = (GetString(args, "preset", "balanced") ?? "balanced").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(preset)) preset = "balanced";
+            if (preset != "fast" && preset != "balanced" && preset != "hq")
+            {
+                return ToolError("Invalid preset '" + preset + "'. Use 'fast', 'balanced', or 'hq'.");
+            }
+
+            int defaultMaxWidth = 1280;
+            string defaultFormat = "jpeg";
+            int defaultQuality = 80;
+            bool useBicubic = false;
+            if (preset == "fast")
+            {
+                defaultMaxWidth = 960;
+                defaultFormat = "jpeg";
+                defaultQuality = 65;
+                useBicubic = false;
+            }
+            else if (preset == "hq")
+            {
+                defaultMaxWidth = 0;
+                defaultFormat = "png";
+                defaultQuality = 95;
+                useBicubic = true;
+            }
+
+            int maxWidth = (args.ContainsKey("max_width") && args["max_width"] != null)
+                ? GetInt(args, "max_width", defaultMaxWidth)
+                : defaultMaxWidth;
+            string format = (args.ContainsKey("format") && args["format"] != null)
+                ? (GetString(args, "format", defaultFormat) ?? defaultFormat).Trim().ToLowerInvariant()
+                : defaultFormat;
+            int quality = (args.ContainsKey("quality") && args["quality"] != null)
+                ? ClampInt(GetInt(args, "quality", defaultQuality), 1, 100)
+                : defaultQuality;
+            bool grayscale = GetBool(args, "grayscale", false);
+            bool changedOnly = GetBool(args, "changed_only", false);
             bool drawCursor = GetBool(args, "draw_cursor", true);
             bool drawGrid = GetBool(args, "grid", false);
             int gridStep = ClampInt(GetInt(args, "grid_step", 100), 50, 500);
@@ -4176,15 +6128,14 @@ namespace PcControlMcp
                 return ToolError(targetErr);
             }
 
-            _lastCaptureRect = captureRect;
+            Rectangle origCaptureRect = captureRect;
             Native.POINT cursor = GetCursorPosition();
 
-            List<UiMatch> annotatedMatches = null;
-            bool annotateTimedOut = false;
+            // Run UIA inspection IN PARALLEL with screen capture when annotate_ui=true.
+            UiFindTask annotateTask = null;
             WindowEntry annotatedWin = null;
             if (annotateUi)
             {
-                annotatedMatches = new List<UiMatch>();
                 annotatedWin = capturedWin;
                 if (annotatedWin == null)
                 {
@@ -4196,62 +6147,129 @@ namespace PcControlMcp
                 }
                 if (annotatedWin != null)
                 {
-                    List<UiMatch> rawMatches = FindUiElementsWithTimeout(
+                    annotateTask = StartUiFindAsync(
                         annotatedWin.Hwnd,
+                        null,
                         null, null, null, null,
                         true,
                         false,
                         10,
                         annotateMaxElements + 30,
-                        2500,
-                        out annotateTimedOut
+                        2500
                     );
-                    HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    for (int i = 0; i < rawMatches.Count && annotatedMatches.Count < annotateMaxElements; i++)
-                    {
-                        UiMatch m = rawMatches[i];
-                        if (m.Bounds.Width < 4 || m.Bounds.Height < 4) continue;
-                        Rectangle inter = Rectangle.Intersect(m.Bounds, captureRect);
-                        if (inter.Width < 4 || inter.Height < 4) continue;
-                        string key = m.Bounds.X + "," + m.Bounds.Y + "," + m.Bounds.Width + "," + m.Bounds.Height + "|" + (m.ControlTypeName ?? "") + "|" + (m.Name ?? "");
-                        if (seen.Add(key))
-                        {
-                            annotatedMatches.Add(m);
-                        }
-                    }
-                    PopulateUiRefCache(annotatedWin.Hwnd, annotatedWin.Bounds, annotatedMatches);
                 }
             }
 
+            List<UiMatch> annotatedMatches = null;
+            bool annotateTimedOut = false;
             byte[] imageBytes;
             int outWidth;
             int outHeight;
+            bool changedCropped = false;
+            bool hadPriorFrame = false;
+            bool hadAnyChange = false;
+            double changedAreaPct = 0.0;
 
             using (Bitmap raw = CaptureTargetBitmap(captureRect, printWindowHwnd))
             {
-                Bitmap finalBmp = raw;
+                List<UiMatch> rawMatches = null;
+                if (annotateUi)
+                {
+                    annotatedMatches = new List<UiMatch>();
+                    if (annotateTask != null)
+                    {
+                        rawMatches = CompleteUiFindAsync(annotateTask, out annotateTimedOut);
+                    }
+                }
+
+                string frameKey = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0}|{1},{2},{3},{4}|{5}",
+                    captureTarget ?? "",
+                    origCaptureRect.X, origCaptureRect.Y, origCaptureRect.Width, origCaptureRect.Height,
+                    printWindowHwnd.ToInt64()
+                );
+                ScreenshotFrameSnapshot currSnap = ComputeFrameFingerprint(raw);
+                ScreenshotFrameSnapshot prevSnap = SwapFrameSnapshot(frameKey, currSnap);
+                hadPriorFrame = (prevSnap != null);
+
+                Bitmap workingBmp = raw;
+                Bitmap cropped = null;
                 Bitmap resized = null;
                 try
                 {
-                    if (maxWidth > 0 && raw.Width > maxWidth)
+                    if (changedOnly && prevSnap != null)
+                    {
+                        Rectangle cropLocal;
+                        if (TryComputeChangedCropRect(prevSnap, currSnap, out cropLocal, out changedAreaPct, out hadAnyChange))
+                        {
+                            cropped = new Bitmap(cropLocal.Width, cropLocal.Height, PixelFormat.Format24bppRgb);
+                            using (Graphics cg = Graphics.FromImage(cropped))
+                            {
+                                cg.CompositingMode = CompositingMode.SourceCopy;
+                                cg.DrawImage(raw, new Rectangle(0, 0, cropLocal.Width, cropLocal.Height), cropLocal, GraphicsUnit.Pixel);
+                            }
+                            workingBmp = cropped;
+                            captureRect = new Rectangle(origCaptureRect.X + cropLocal.X, origCaptureRect.Y + cropLocal.Y, cropLocal.Width, cropLocal.Height);
+                            changedCropped = true;
+                        }
+                    }
+
+                    _lastCaptureRect = captureRect;
+
+                    if (annotateUi && annotatedWin != null && rawMatches != null)
+                    {
+                        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        for (int i = 0; i < rawMatches.Count && annotatedMatches.Count < annotateMaxElements; i++)
+                        {
+                            UiMatch m = rawMatches[i];
+                            if (m.Bounds.Width < 4 || m.Bounds.Height < 4) continue;
+                            Rectangle inter = Rectangle.Intersect(m.Bounds, captureRect);
+                            if (inter.Width < 4 || inter.Height < 4) continue;
+                            string key = m.Bounds.X + "," + m.Bounds.Y + "," + m.Bounds.Width + "," + m.Bounds.Height + "|" + (m.ControlTypeName ?? "") + "|" + (m.Name ?? "");
+                            if (seen.Add(key))
+                            {
+                                annotatedMatches.Add(m);
+                            }
+                        }
+                        PopulateUiRefCache(annotatedWin.Hwnd, annotatedWin.Bounds, annotatedMatches);
+                    }
+
+                    Bitmap finalBmp = workingBmp;
+                    if (maxWidth > 0 && workingBmp.Width > maxWidth)
                     {
                         outWidth = maxWidth;
-                        outHeight = Math.Max(1, (int)Math.Round(raw.Height * ((double)maxWidth / raw.Width)));
+                        outHeight = Math.Max(1, (int)Math.Round(workingBmp.Height * ((double)maxWidth / workingBmp.Width)));
                         resized = new Bitmap(outWidth, outHeight, PixelFormat.Format24bppRgb);
                         using (Graphics rg = Graphics.FromImage(resized))
                         {
-                            rg.CompositingQuality = CompositingQuality.HighQuality;
-                            rg.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                            rg.SmoothingMode = SmoothingMode.HighQuality;
-                            rg.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                            rg.DrawImage(raw, new Rectangle(0, 0, outWidth, outHeight));
+                            if (useBicubic)
+                            {
+                                rg.CompositingQuality = CompositingQuality.HighQuality;
+                                rg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                rg.SmoothingMode = SmoothingMode.HighQuality;
+                                rg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            }
+                            else
+                            {
+                                rg.CompositingQuality = CompositingQuality.HighSpeed;
+                                rg.InterpolationMode = InterpolationMode.Bilinear;
+                                rg.SmoothingMode = SmoothingMode.None;
+                                rg.PixelOffsetMode = PixelOffsetMode.Half;
+                            }
+                            rg.DrawImage(workingBmp, new Rectangle(0, 0, outWidth, outHeight));
                         }
                         finalBmp = resized;
                     }
                     else
                     {
-                        outWidth = raw.Width;
-                        outHeight = raw.Height;
+                        outWidth = workingBmp.Width;
+                        outHeight = workingBmp.Height;
+                    }
+
+                    if (grayscale)
+                    {
+                        ApplyGrayscaleInPlace(finalBmp);
                     }
 
                     if (drawGrid)
@@ -4271,36 +6289,17 @@ namespace PcControlMcp
                         DrawCursorOverlay(finalBmp, cx, cy);
                     }
 
-                    using (MemoryStream ms = new MemoryStream())
-                    {
-                        if (isPng)
-                        {
-                            finalBmp.Save(ms, ImageFormat.Png);
-                        }
-                        else
-                        {
-                            ImageCodecInfo jpegCodec = GetEncoder(ImageFormat.Jpeg);
-                            if (jpegCodec != null)
-                            {
-                                using (EncoderParameters ep = new EncoderParameters(1))
-                                {
-                                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-                                    finalBmp.Save(ms, jpegCodec, ep);
-                                }
-                            }
-                            else
-                            {
-                                finalBmp.Save(ms, ImageFormat.Jpeg);
-                            }
-                        }
-                        imageBytes = ms.ToArray();
-                    }
+                    imageBytes = EncodeBitmapBytes(finalBmp, isPng, quality);
                 }
                 finally
                 {
                     if (resized != null)
                     {
                         resized.Dispose();
+                    }
+                    if (cropped != null)
+                    {
+                        cropped.Dispose();
                     }
                 }
             }
@@ -4320,6 +6319,7 @@ namespace PcControlMcp
 
             Dictionary<string, object> meta = new Dictionary<string, object>();
             meta["target"] = captureTarget;
+            meta["preset"] = preset;
             meta["region"] = RectToDict(captureRect);
             meta["image_size"] = Dict("width", outWidth, "height", outHeight);
             meta["scale_x"] = Math.Round((double)captureRect.Width / outWidth, 4);
@@ -4328,6 +6328,28 @@ namespace PcControlMcp
             meta["bytes"] = imageBytes.Length;
             meta["cursor"] = PointToDict(cursor.X, cursor.Y);
             meta["active_window"] = GetActiveWindowInfo();
+            if (grayscale)
+            {
+                meta["grayscale"] = true;
+            }
+            if (changedOnly)
+            {
+                meta["changed_only"] = true;
+                meta["changed_cropped"] = changedCropped;
+                meta["has_prior_frame"] = hadPriorFrame;
+                if (hadPriorFrame)
+                {
+                    meta["changed_area_pct"] = Math.Round(changedAreaPct, 2);
+                    if (!hadAnyChange)
+                    {
+                        meta["no_change"] = true;
+                    }
+                }
+                if (changedCropped)
+                {
+                    meta["full_region"] = RectToDict(origCaptureRect);
+                }
+            }
             if (capturedWin != null)
             {
                 meta["captured_window"] = WindowEntryToDict(capturedWin);
@@ -4648,6 +6670,13 @@ namespace PcControlMcp
 
         private static Dictionary<string, object> ExecuteMouseClick(Dictionary<string, object> args)
         {
+            string obsMode;
+            string obsErr;
+            if (!TryValidateObserveAfter(args, out obsMode, out obsErr))
+            {
+                return ToolError(obsErr);
+            }
+
             double? x = GetNullableDouble(args, "x");
             double? y = GetNullableDouble(args, "y");
             bool normalized = GetBool(args, "normalized", false);
@@ -4659,6 +6688,8 @@ namespace PcControlMcp
             bool background = GetBool(args, "background", false);
             bool restoreCursor = GetBool(args, "restore_cursor", false);
             bool highlight = GetBool(args, "highlight", true);
+            bool fast = GetBool(args, "fast", false);
+            bool trackChange = GetBool(args, "track_change", true);
             bool allowProtected = GetBool(args, "allow_protected", false);
 
             if (x.HasValue != y.HasValue)
@@ -4699,7 +6730,7 @@ namespace PcControlMcp
                     return BuildKillSwitchAbortResult(Dict("background", true, "button", button, "action", action));
                 }
 
-                return ToolJson(Dict(
+                Dictionary<string, object> bgRes = Dict(
                     "ok", true,
                     "background", true,
                     "button", button,
@@ -4708,7 +6739,8 @@ namespace PcControlMcp
                     "hwnd", postedHwnd.ToInt64(),
                     "target", PointToDict(target.X, target.Y),
                     "client", PointToDict(clientPt.X, clientPt.Y)
-                ));
+                );
+                return FinalizeActionResponse(bgRes, args, null, bgWin, allowProtected, false, true);
             }
 
             bool hasWindowSel = GetDict(args, "window") != null;
@@ -4723,6 +6755,8 @@ namespace PcControlMcp
             bool focusFirst = GetBool(args, "focus_first", hasWindowSel);
             Rectangle? refRect = ResolveOptionalWindowRect(args, focusFirst, allowProtected);
 
+            ActionDeltaBaseline deltaBase = CaptureActionDeltaBaseline(trackChange, null);
+
             bool cursorRestored = false;
             if (x.HasValue && y.HasValue)
             {
@@ -4733,10 +6767,10 @@ namespace PcControlMcp
                     return ToolError(ptProtErr);
                 }
                 Native.POINT origCursor = GetCursorPosition();
-                ClickAtPoint(target.X, target.Y, button, clicks, action, highlight);
+                ClickAtPoint(target.X, target.Y, button, clicks, action, highlight, fast);
                 if (restoreCursor)
                 {
-                    bool sleptRestore = KillSwitch.SleepInterruptible(25);
+                    bool sleptRestore = KillSwitch.SleepInterruptible(fast ? 10 : 25);
                     MoveMouseTo(origCursor.X, origCursor.Y);
                     cursorRestored = true;
                     if (!sleptRestore)
@@ -4753,7 +6787,7 @@ namespace PcControlMcp
                 {
                     return ToolError(ptProtErr);
                 }
-                PerformMouseButtonAction(button, clicks, action);
+                PerformMouseButtonAction(button, clicks, action, fast);
                 if (highlight && ClickHighlight.IsEnabledByEnv())
                 {
                     ClickHighlight.FlashAt(curBefore.X, curBefore.Y, button);
@@ -4773,23 +6807,32 @@ namespace PcControlMcp
                 "clicks", action == "click" ? clicks : 1,
                 "cursor", PointToDict(actual.X, actual.Y)
             );
+            if (fast)
+            {
+                clickResult["fast"] = true;
+            }
             if (cursorRestored)
             {
                 clickResult["cursor_restored"] = true;
             }
-            return ToolJson(clickResult);
+            return FinalizeActionResponse(clickResult, args, deltaBase, null, allowProtected, true, false);
         }
 
         private static void ClickAtPoint(int x, int y, string button, int clicks, string action)
         {
-            ClickAtPoint(x, y, button, clicks, action, false);
+            ClickAtPoint(x, y, button, clicks, action, false, false);
         }
 
         private static void ClickAtPoint(int x, int y, string button, int clicks, string action, bool highlight)
         {
+            ClickAtPoint(x, y, button, clicks, action, highlight, false);
+        }
+
+        private static void ClickAtPoint(int x, int y, string button, int clicks, string action, bool highlight, bool fast)
+        {
             MoveMouseTo(x, y);
-            Thread.Sleep(15);
-            PerformMouseButtonAction(button, clicks, action);
+            Thread.Sleep(fast ? 5 : 15);
+            PerformMouseButtonAction(button, clicks, action, fast);
             if (highlight && ClickHighlight.IsEnabledByEnv())
             {
                 ClickHighlight.FlashAt(x, y, button);
@@ -4797,6 +6840,11 @@ namespace PcControlMcp
         }
 
         private static void PerformMouseButtonAction(string button, int clicks, string action)
+        {
+            PerformMouseButtonAction(button, clicks, action, false);
+        }
+
+        private static void PerformMouseButtonAction(string button, int clicks, string action, bool fast)
         {
             uint downFlag;
             uint upFlag;
@@ -4812,14 +6860,16 @@ namespace PcControlMcp
             }
             else if (action == "click")
             {
+                int holdMs = fast ? 8 : 22;
+                int interClickMs = fast ? 25 : 45;
                 for (int i = 0; i < clicks; i++)
                 {
                     SendMouseFlag(downFlag, 0);
-                    Thread.Sleep(22);
+                    Thread.Sleep(holdMs);
                     SendMouseFlag(upFlag, 0);
                     if (i < clicks - 1)
                     {
-                        Thread.Sleep(45);
+                        Thread.Sleep(interClickMs);
                     }
                 }
             }
@@ -5028,6 +7078,13 @@ namespace PcControlMcp
 
         private static Dictionary<string, object> ExecuteTypeText(Dictionary<string, object> args)
         {
+            string obsMode;
+            string obsErr;
+            if (!TryValidateObserveAfter(args, out obsMode, out obsErr))
+            {
+                return ToolError(obsErr);
+            }
+
             string text = GetString(args, "text", null);
             if (text == null)
             {
@@ -5064,6 +7121,7 @@ namespace PcControlMcp
             bool pressEnter = GetBool(args, "press_enter", false);
             bool background = GetBool(args, "background", false);
             int waitAfterMs = ClampInt(GetInt(args, "wait_after_ms", 0), 0, 30000);
+            bool trackChange = GetBool(args, "track_change", true);
             bool allowProtected = GetBool(args, "allow_protected", false);
 
             if (background)
@@ -5087,7 +7145,7 @@ namespace PcControlMcp
                 {
                     return BuildKillSwitchAbortResult(Dict("background", true, "hwnd", targetHwnd.ToInt64()));
                 }
-                return ToolJson(Dict(
+                Dictionary<string, object> bgTypeRes = Dict(
                     "ok", true,
                     "background", true,
                     "mode", "background_wm_char",
@@ -5095,7 +7153,8 @@ namespace PcControlMcp
                     "length", text.Length,
                     "cleared_first", clearFirst,
                     "pressed_enter", pressEnter
-                ));
+                );
+                return FinalizeActionResponse(bgTypeRes, args, null, bgWin, allowProtected, false, true);
             }
 
             if (GetDict(args, "window") == null)
@@ -5112,9 +7171,10 @@ namespace PcControlMcp
             // Detect foreground process for auto RDP paste-restore delay
             string fgProcess = "";
             IntPtr fgHwnd = Native.GetForegroundWindow();
+            WindowEntry fgWin = null;
             if (fgHwnd != IntPtr.Zero)
             {
-                WindowEntry fgWin = GetWindowEntry(fgHwnd);
+                fgWin = GetWindowEntry(fgHwnd);
                 if (fgWin != null)
                 {
                     fgProcess = fgWin.ProcessName ?? "";
@@ -5133,6 +7193,7 @@ namespace PcControlMcp
 
             bool useScancodeMode = (typingMode == "scancode");
             bool usePasteMode = (typingMode == "paste");
+            ActionDeltaBaseline deltaBase = CaptureActionDeltaBaseline(trackChange, fgWin);
 
             if (clearFirst)
             {
@@ -5181,7 +7242,7 @@ namespace PcControlMcp
                 resp["paste_restore_delay_ms"] = effectiveRestoreDelayMs;
                 resp["clipboard_restored"] = (effectiveRestoreDelayMs > 0);
             }
-            return ToolJson(resp);
+            return FinalizeActionResponse(resp, args, deltaBase, fgWin, allowProtected, true, false);
         }
 
         private static bool TypeTextInternal(string text, int intervalMs, bool paste, bool pressEnter)
@@ -5318,6 +7379,52 @@ namespace PcControlMcp
                     }
                 }
             }
+            else if (!useScancode && intervalMs == 0)
+            {
+                // Batched SendInput: up to 64 chars (128 INPUT structs) per Win32 call
+                List<Native.INPUT> batch = new List<Native.INPUT>(128);
+                for (int i = 0; i < text.Length; i++)
+                {
+                    if (KillSwitch.IsAborted())
+                    {
+                        return false;
+                    }
+                    char ch = text[i];
+                    if (ch == '\r')
+                    {
+                        if (batch.Count > 0) FlushUnicodeBatch(batch);
+                        if (i + 1 < text.Length && text[i + 1] == '\n') i++;
+                        SendVirtualKeyTap(0x0D, 15, false);
+                    }
+                    else if (ch == '\n')
+                    {
+                        if (batch.Count > 0) FlushUnicodeBatch(batch);
+                        SendVirtualKeyTap(0x0D, 15, false);
+                    }
+                    else if (ch == '\t')
+                    {
+                        if (batch.Count > 0) FlushUnicodeBatch(batch);
+                        SendVirtualKeyTap(0x09, 15, false);
+                    }
+                    else if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                    {
+                        char low = text[i + 1];
+                        i++;
+                        if (batch.Count + 4 > 128) FlushUnicodeBatch(batch);
+                        AppendUnicodeSurrogateInputs(batch, ch, low);
+                    }
+                    else
+                    {
+                        if (batch.Count + 2 > 128) FlushUnicodeBatch(batch);
+                        AppendUnicodeCharInputs(batch, ch);
+                    }
+                }
+                if (batch.Count > 0)
+                {
+                    if (KillSwitch.IsAborted()) return false;
+                    FlushUnicodeBatch(batch);
+                }
+            }
             else
             {
                 IntPtr hkl = useScancode ? GetActiveKeyboardLayout() : IntPtr.Zero;
@@ -5391,6 +7498,13 @@ namespace PcControlMcp
 
         private static Dictionary<string, object> ExecuteKeyPress(Dictionary<string, object> args)
         {
+            string obsMode;
+            string obsErr;
+            if (!TryValidateObserveAfter(args, out obsMode, out obsErr))
+            {
+                return ToolError(obsErr);
+            }
+
             string keyName = GetString(args, "key", null);
             if (string.IsNullOrWhiteSpace(keyName))
             {
@@ -5403,6 +7517,7 @@ namespace PcControlMcp
             bool useScancode = GetBool(args, "scancode", false);
             bool background = GetBool(args, "background", false);
             int waitAfterMs = ClampInt(GetInt(args, "wait_after_ms", 0), 0, 30000);
+            bool trackChange = GetBool(args, "track_change", true);
             bool allowProtected = GetBool(args, "allow_protected", false);
 
             ushort vk;
@@ -5458,7 +7573,8 @@ namespace PcControlMcp
                     return BuildKillSwitchAbortResult(Dict("background", true, "key", keyName, "action", action));
                 }
 
-                return ToolJson(Dict("ok", true, "background", true, "hwnd", targetHwnd.ToInt64(), "key", keyName, "action", action, "repeat", action == "press" ? repeat : 1));
+                Dictionary<string, object> bgKeyRes = Dict("ok", true, "background", true, "hwnd", targetHwnd.ToInt64(), "key", keyName, "action", action, "repeat", action == "press" ? repeat : 1);
+                return FinalizeActionResponse(bgKeyRes, args, null, bgWin, allowProtected, false, true);
             }
 
             if (GetDict(args, "window") == null)
@@ -5471,6 +7587,7 @@ namespace PcControlMcp
             }
 
             FocusOptionalWindow(args, allowProtected);
+            ActionDeltaBaseline deltaBase = CaptureActionDeltaBaseline(trackChange, null);
 
             if (action == "down")
             {
@@ -5505,11 +7622,19 @@ namespace PcControlMcp
                 return BuildKillSwitchAbortResult(Dict("key", keyName, "action", action));
             }
 
-            return ToolJson(Dict("ok", true, "key", keyName, "action", action, "repeat", action == "press" ? repeat : 1, "scancode", useScancode));
+            Dictionary<string, object> keyRes = Dict("ok", true, "key", keyName, "action", action, "repeat", action == "press" ? repeat : 1, "scancode", useScancode);
+            return FinalizeActionResponse(keyRes, args, deltaBase, null, allowProtected, true, false);
         }
 
         private static Dictionary<string, object> ExecuteHotkey(Dictionary<string, object> args)
         {
+            string obsMode;
+            string obsErr;
+            if (!TryValidateObserveAfter(args, out obsMode, out obsErr))
+            {
+                return ToolError(obsErr);
+            }
+
             List<string> keys = GetStringList(args, "keys");
             if (keys.Count == 0)
             {
@@ -5541,6 +7666,7 @@ namespace PcControlMcp
             int holdMs = ClampInt(GetInt(args, "hold_ms", 30), 0, 2000);
             bool useScancode = GetBool(args, "scancode", false);
             int waitAfterMs = ClampInt(GetInt(args, "wait_after_ms", 0), 0, 30000);
+            bool trackChange = GetBool(args, "track_change", true);
             bool allowProtected = GetBool(args, "allow_protected", false);
 
             ushort[] vks = new ushort[keys.Count];
@@ -5564,6 +7690,7 @@ namespace PcControlMcp
             }
 
             FocusOptionalWindow(args, allowProtected);
+            ActionDeltaBaseline deltaBase = CaptureActionDeltaBaseline(trackChange, null);
             SendKeyCombo(vks, holdMs, useScancode);
 
             if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
@@ -5571,7 +7698,8 @@ namespace PcControlMcp
                 return BuildKillSwitchAbortResult(Dict("keys", keys));
             }
 
-            return ToolJson(Dict("ok", true, "keys", keys));
+            Dictionary<string, object> hotkeyRes = Dict("ok", true, "keys", keys);
+            return FinalizeActionResponse(hotkeyRes, args, deltaBase, null, allowProtected, true, false);
         }
 
         private static Dictionary<string, object> ExecuteWait(Dictionary<string, object> args)
@@ -5982,6 +8110,24 @@ namespace PcControlMcp
 
         // ==================== Coordinate & Input Helpers ====================
 
+        private static bool FocusWindowIfNeeded(IntPtr hwnd, int postFocusSleepMs)
+        {
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd))
+            {
+                return false;
+            }
+            if (!Native.IsIconic(hwnd) && Native.GetForegroundWindow() == hwnd)
+            {
+                return false;
+            }
+            FocusWindowHandle(hwnd);
+            if (postFocusSleepMs > 0)
+            {
+                Thread.Sleep(postFocusSleepMs);
+            }
+            return true;
+        }
+
         private static void FocusOptionalWindow(Dictionary<string, object> args, bool allowProtected)
         {
             Dictionary<string, object> winSel = GetDict(args, "window");
@@ -5996,8 +8142,7 @@ namespace PcControlMcp
             {
                 throw new InvalidOperationException(protErr);
             }
-            FocusWindowHandle(w.Hwnd);
-            Thread.Sleep(40);
+            FocusWindowIfNeeded(w.Hwnd, 40);
         }
 
         private static Rectangle? ResolveOptionalWindowRect(Dictionary<string, object> args, bool focusFirst, bool allowProtected)
@@ -6018,9 +8163,10 @@ namespace PcControlMcp
                 }
                 if (focusFirst)
                 {
-                    FocusWindowHandle(w.Hwnd);
-                    Thread.Sleep(40);
-                    w = GetWindowEntry(w.Hwnd) ?? w;
+                    if (FocusWindowIfNeeded(w.Hwnd, 40))
+                    {
+                        w = GetWindowEntry(w.Hwnd) ?? w;
+                    }
                 }
                 Rectangle r = GetWindowTargetRect(w, clientArea);
                 if (r.Width > 0 && r.Height > 0) return r;
@@ -6220,6 +8366,66 @@ namespace PcControlMcp
             {
                 int err = Marshal.GetLastWin32Error();
                 throw new InvalidOperationException("SendInput (mouse) failed with Win32 error " + err + " (target window may be elevated/UIPI-protected).");
+            }
+        }
+
+        private static void AppendUnicodeCharInputs(List<Native.INPUT> batch, char ch)
+        {
+            Native.INPUT down = new Native.INPUT();
+            down.type = Native.INPUT_KEYBOARD;
+            down.u.ki.wVk = 0;
+            down.u.ki.wScan = ch;
+            down.u.ki.dwFlags = Native.KEYEVENTF_UNICODE;
+            batch.Add(down);
+
+            Native.INPUT up = new Native.INPUT();
+            up.type = Native.INPUT_KEYBOARD;
+            up.u.ki.wVk = 0;
+            up.u.ki.wScan = ch;
+            up.u.ki.dwFlags = Native.KEYEVENTF_UNICODE | Native.KEYEVENTF_KEYUP;
+            batch.Add(up);
+        }
+
+        private static void AppendUnicodeSurrogateInputs(List<Native.INPUT> batch, char high, char low)
+        {
+            Native.INPUT hDown = new Native.INPUT();
+            hDown.type = Native.INPUT_KEYBOARD;
+            hDown.u.ki.wScan = high;
+            hDown.u.ki.dwFlags = Native.KEYEVENTF_UNICODE;
+            batch.Add(hDown);
+
+            Native.INPUT lDown = new Native.INPUT();
+            lDown.type = Native.INPUT_KEYBOARD;
+            lDown.u.ki.wScan = low;
+            lDown.u.ki.dwFlags = Native.KEYEVENTF_UNICODE;
+            batch.Add(lDown);
+
+            Native.INPUT hUp = new Native.INPUT();
+            hUp.type = Native.INPUT_KEYBOARD;
+            hUp.u.ki.wScan = high;
+            hUp.u.ki.dwFlags = Native.KEYEVENTF_UNICODE | Native.KEYEVENTF_KEYUP;
+            batch.Add(hUp);
+
+            Native.INPUT lUp = new Native.INPUT();
+            lUp.type = Native.INPUT_KEYBOARD;
+            lUp.u.ki.wScan = low;
+            lUp.u.ki.dwFlags = Native.KEYEVENTF_UNICODE | Native.KEYEVENTF_KEYUP;
+            batch.Add(lUp);
+        }
+
+        private static void FlushUnicodeBatch(List<Native.INPUT> batch)
+        {
+            if (batch == null || batch.Count == 0)
+            {
+                return;
+            }
+            Native.INPUT[] arr = batch.ToArray();
+            batch.Clear();
+            uint sent = Native.SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(Native.INPUT)));
+            if (sent == 0)
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new InvalidOperationException("SendInput (unicode batch) failed with Win32 error " + err + ".");
             }
         }
 
@@ -6655,6 +8861,78 @@ namespace PcControlMcp
             return BuildWindowEntry(hwnd, Native.GetForegroundWindow());
         }
 
+        private sealed class PidCacheEntry
+        {
+            public string ProcessName;
+            public bool? IsElevated;
+            public long CachedTickMs;
+        }
+
+        private static void ResolveProcessInfoCached(uint pid, out string processName, out bool? isElevated)
+        {
+            processName = "";
+            isElevated = null;
+            if (pid == 0)
+            {
+                return;
+            }
+
+            long nowMs = MonotonicClock.ElapsedMilliseconds;
+            lock (PidCacheLock)
+            {
+                PidCacheEntry cached;
+                if (PidCache.TryGetValue(pid, out cached) && (nowMs - cached.CachedTickMs) < PidCacheTtlMs)
+                {
+                    processName = cached.ProcessName;
+                    isElevated = cached.IsElevated;
+                    return;
+                }
+            }
+
+            try
+            {
+                using (Process p = Process.GetProcessById((int)pid))
+                {
+                    processName = p.ProcessName ?? "";
+                }
+            }
+            catch
+            {
+                processName = "";
+            }
+
+            isElevated = IsProcessElevated(pid);
+
+            lock (PidCacheLock)
+            {
+                if (PidCache.Count >= 256 && !PidCache.ContainsKey(pid))
+                {
+                    List<uint> expired = new List<uint>();
+                    foreach (KeyValuePair<uint, PidCacheEntry> kv in PidCache)
+                    {
+                        if ((nowMs - kv.Value.CachedTickMs) >= PidCacheTtlMs)
+                        {
+                            expired.Add(kv.Key);
+                        }
+                    }
+                    for (int i = 0; i < expired.Count; i++)
+                    {
+                        PidCache.Remove(expired[i]);
+                    }
+                    if (PidCache.Count >= 256)
+                    {
+                        PidCache.Clear();
+                    }
+                }
+                PidCache[pid] = new PidCacheEntry
+                {
+                    ProcessName = processName,
+                    IsElevated = isElevated,
+                    CachedTickMs = nowMs
+                };
+            }
+        }
+
         private static WindowEntry BuildWindowEntry(IntPtr hwnd, IntPtr fg)
         {
             StringBuilder titleBuf = new StringBuilder(512);
@@ -6665,20 +8943,9 @@ namespace PcControlMcp
 
             uint pid = 0;
             Native.GetWindowThreadProcessId(hwnd, out pid);
-            string processName = "";
-            if (pid != 0)
-            {
-                try
-                {
-                    using (Process p = Process.GetProcessById((int)pid))
-                    {
-                        processName = p.ProcessName;
-                    }
-                }
-                catch
-                {
-                }
-            }
+            string processName;
+            bool? isElevated;
+            ResolveProcessInfoCached(pid, out processName, out isElevated);
 
             return new WindowEntry
             {
@@ -6691,7 +8958,7 @@ namespace PcControlMcp
                 IsActive = (hwnd == fg),
                 IsMinimized = Native.IsIconic(hwnd),
                 IsMaximized = Native.IsZoomed(hwnd),
-                IsElevated = pid != 0 ? IsProcessElevated(pid) : (bool?)null
+                IsElevated = isElevated
             };
         }
 
@@ -6994,6 +9261,23 @@ namespace PcControlMcp
             return bmp;
         }
 
+        private static ImageCodecInfo GetJpegCodec()
+        {
+            if (_jpegCodecResolved)
+            {
+                return _cachedJpegCodec;
+            }
+            lock (CodecLock)
+            {
+                if (!_jpegCodecResolved)
+                {
+                    _cachedJpegCodec = GetEncoder(ImageFormat.Jpeg);
+                    _jpegCodecResolved = true;
+                }
+                return _cachedJpegCodec;
+            }
+        }
+
         private static ImageCodecInfo GetEncoder(ImageFormat format)
         {
             ImageCodecInfo[] codecs = ImageCodecInfo.GetImageEncoders();
@@ -7242,6 +9526,8 @@ namespace PcControlMcp
 
         public const uint SRCCOPY = 0x00CC0020;
         public const uint CAPTUREBLT = 0x40000000;
+        public const int COLORONCOLOR = 3;
+        public const int HALFTONE = 4;
 
         public const int GWL_EXSTYLE = -20;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -7480,6 +9766,20 @@ namespace PcControlMcp
         [DllImport("gdi32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, uint dwRop);
+
+        [DllImport("gdi32.dll")]
+        public static extern int SetStretchBltMode(IntPtr hdc, int iStretchMode);
+
+        [DllImport("gdi32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetBrushOrgEx(IntPtr hdc, int nXOrg, int nYOrg, IntPtr lppt);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool StretchBlt(
+            IntPtr hdcDest, int nXOriginDest, int nYOriginDest, int nWidthDest, int nHeightDest,
+            IntPtr hdcSrc, int nXOriginSrc, int nYOriginSrc, int nWidthSrc, int nHeightSrc,
+            uint dwRop);
 
         [DllImport("shcore.dll")]
         public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);

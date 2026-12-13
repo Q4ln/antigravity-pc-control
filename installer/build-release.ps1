@@ -56,7 +56,7 @@ try {
         Copy-Item -Path $src -Destination (Join-Path $payloadStage $rf) -Force
     }
 
-    $rootDirs = @("assets", "bin", "skills", "src")
+    $rootDirs = @("agents", "assets", "bin", "skills", "src")
     foreach ($rd in $rootDirs) {
         $srcSub = Join-Path $repoRoot $rd
         if (-not (Test-Path $srcSub)) {

@@ -1,11 +1,14 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading;
 using Windows.Foundation;
 using Windows.Globalization;
@@ -57,10 +60,104 @@ namespace PcControlMcp
     {
         private const int DefaultOcrTimeoutMs = 30000;
         private const int FallbackMaxImageDimension = 4096;
+        private const string DefaultEngineCacheKey = "__default__";
+
         private static int _cachedMaxImageDimension = 0;
+        private static int _warmUpStarted = 0;
+        private static string[] _cachedLanguageTags = null;
+
+        private sealed class CachedOcrEngine
+        {
+            internal readonly OcrEngine Engine;
+            internal readonly object RecognizeLock;
+
+            internal CachedOcrEngine(OcrEngine engine)
+            {
+                Engine = engine;
+                RecognizeLock = new object();
+            }
+        }
+
+        private static class WinRtCache
+        {
+            internal static readonly object SyncRoot = new object();
+            internal static readonly ConcurrentDictionary<string, CachedOcrEngine> Engines =
+                new ConcurrentDictionary<string, CachedOcrEngine>(StringComparer.OrdinalIgnoreCase);
+            internal static IReadOnlyList<Language> AvailableLanguages = null;
+            internal static readonly Func<byte[], IBuffer> AsBufferDelegate = ResolveAsBufferDelegate();
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            private static Func<byte[], IBuffer> ResolveAsBufferDelegate()
+            {
+                try
+                {
+                    // Bind WindowsRuntimeBufferExtensions.AsBuffer(byte[]) once at runtime.
+                    // CLR WinRT type unification maps its IBuffer return type directly to
+                    // Windows.Storage.Streams.IBuffer from Windows.Storage.winmd without
+                    // requiring a compile-time reference to the monolithic Windows.winmd.
+                    Type extType = typeof(WindowsRuntimeBufferExtensions);
+                    MethodInfo method = extType.GetMethod(
+                        "AsBuffer",
+                        BindingFlags.Public | BindingFlags.Static,
+                        null,
+                        new Type[] { typeof(byte[]) },
+                        null);
+                    if (method != null)
+                    {
+                        return (Func<byte[], IBuffer>)Delegate.CreateDelegate(
+                            typeof(Func<byte[], IBuffer>),
+                            method,
+                            false);
+                    }
+                }
+                catch
+                {
+                }
+
+                return null;
+            }
+        }
+
+        public static void WarmUpAsync()
+        {
+            if (Interlocked.CompareExchange(ref _warmUpStarted, 1, 0) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                bool queued = ThreadPool.QueueUserWorkItem(
+                    delegate
+                    {
+                        try
+                        {
+                            WarmUpWinRt();
+                        }
+                        catch
+                        {
+                        }
+                    });
+
+                if (!queued)
+                {
+                    Interlocked.Exchange(ref _warmUpStarted, 0);
+                }
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _warmUpStarted, 0);
+            }
+        }
 
         public static List<string> GetAvailableLanguages()
         {
+            string[] cached = Volatile.Read(ref _cachedLanguageTags);
+            if (cached != null && cached.Length > 0)
+            {
+                return new List<string>(cached);
+            }
+
             try
             {
                 return ExecuteOnMta<List<string>>(
@@ -77,6 +174,11 @@ namespace PcControlMcp
         }
 
         public static OcrPageResult RecognizeBitmap(Bitmap bmp, string languageTag)
+        {
+            return RecognizeBitmap(bmp, languageTag, 0);
+        }
+
+        public static OcrPageResult RecognizeBitmap(Bitmap bmp, string languageTag, int maxWidth)
         {
             if (bmp == null)
             {
@@ -103,6 +205,9 @@ namespace PcControlMcp
             try
             {
                 int maxDim = GetMaxImageDimensionSafe();
+                int effectiveMaxWidth = (maxWidth > 0 && maxWidth < maxDim) ? maxWidth : maxDim;
+                int effectiveMaxHeight = maxDim;
+
                 Bitmap workingBmp = bmp;
                 bool ownsWorkingBmp = false;
                 double scaleBackX = 1.0;
@@ -110,35 +215,53 @@ namespace PcControlMcp
 
                 try
                 {
-                    if (origWidth > maxDim || origHeight > maxDim)
+                    if (origWidth > effectiveMaxWidth || origHeight > effectiveMaxHeight)
                     {
-                        double downScale = Math.Min((double)maxDim / (double)origWidth, (double)maxDim / (double)origHeight);
-                        int scaledW = Math.Max(1, Math.Min(maxDim, (int)Math.Floor((double)origWidth * downScale)));
-                        int scaledH = Math.Max(1, Math.Min(maxDim, (int)Math.Floor((double)origHeight * downScale)));
+                        double downScale = Math.Min(
+                            (double)effectiveMaxWidth / (double)origWidth,
+                            (double)effectiveMaxHeight / (double)origHeight);
+                        int scaledW = ClampInt(
+                            (int)Math.Round((double)origWidth * downScale, MidpointRounding.AwayFromZero),
+                            1,
+                            effectiveMaxWidth);
+                        int scaledH = ClampInt(
+                            (int)Math.Round((double)origHeight * downScale, MidpointRounding.AwayFromZero),
+                            1,
+                            effectiveMaxHeight);
 
-                        Bitmap scaledBmp = new Bitmap(scaledW, scaledH, PixelFormat.Format32bppArgb);
-                        try
+                        if (scaledW < origWidth || scaledH < origHeight)
                         {
-                            using (Graphics g = Graphics.FromImage(scaledBmp))
+                            Bitmap scaledBmp = new Bitmap(scaledW, scaledH, PixelFormat.Format32bppArgb);
+                            try
                             {
-                                g.CompositingMode = CompositingMode.SourceCopy;
-                                g.CompositingQuality = CompositingQuality.HighQuality;
-                                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                                g.SmoothingMode = SmoothingMode.HighQuality;
-                                g.DrawImage(bmp, new Rectangle(0, 0, scaledW, scaledH), 0, 0, origWidth, origHeight, GraphicsUnit.Pixel);
+                                using (Graphics g = Graphics.FromImage(scaledBmp))
+                                {
+                                    g.CompositingMode = CompositingMode.SourceCopy;
+                                    g.CompositingQuality = CompositingQuality.HighSpeed;
+                                    g.InterpolationMode = InterpolationMode.Bilinear;
+                                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                                    g.SmoothingMode = SmoothingMode.None;
+                                    g.DrawImage(
+                                        bmp,
+                                        new Rectangle(0, 0, scaledW, scaledH),
+                                        0,
+                                        0,
+                                        origWidth,
+                                        origHeight,
+                                        GraphicsUnit.Pixel);
+                                }
                             }
-                        }
-                        catch
-                        {
-                            scaledBmp.Dispose();
-                            throw;
-                        }
+                            catch
+                            {
+                                scaledBmp.Dispose();
+                                throw;
+                            }
 
-                        workingBmp = scaledBmp;
-                        ownsWorkingBmp = true;
-                        scaleBackX = (double)origWidth / (double)scaledW;
-                        scaleBackY = (double)origHeight / (double)scaledH;
+                            workingBmp = scaledBmp;
+                            ownsWorkingBmp = true;
+                            scaleBackX = (double)origWidth / (double)scaledW;
+                            scaleBackY = (double)origHeight / (double)scaledH;
+                        }
                     }
 
                     int workWidth = workingBmp.Width;
@@ -243,15 +366,90 @@ namespace PcControlMcp
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static List<string> GetAvailableLanguagesWinRt()
+        private static void WarmUpWinRt()
         {
-            List<string> result = new List<string>();
-            IReadOnlyList<Language> languages = OcrEngine.AvailableRecognizerLanguages;
-            if (languages == null)
+            try
             {
-                return result;
+                if (Volatile.Read(ref _cachedMaxImageDimension) <= 0)
+                {
+                    int resolved = GetMaxImageDimensionWinRt();
+                    if (resolved > 0)
+                    {
+                        Volatile.Write(ref _cachedMaxImageDimension, resolved);
+                    }
+                }
+            }
+            catch
+            {
             }
 
+            try
+            {
+                GetAvailableLanguagesCachedWinRt();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                string ignoredError;
+                GetOrCreateEngineWinRt(null, out ignoredError);
+            }
+            catch
+            {
+            }
+        }
+
+        private static string NormalizeLanguageCacheKey(string languageTag)
+        {
+            if (string.IsNullOrWhiteSpace(languageTag))
+            {
+                return DefaultEngineCacheKey;
+            }
+            return languageTag.Trim().ToLowerInvariant();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static IReadOnlyList<Language> GetAvailableLanguagesCachedWinRt()
+        {
+            lock (WinRtCache.SyncRoot)
+            {
+                return GetAvailableLanguagesCachedUnlockedWinRt();
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static IReadOnlyList<Language> GetAvailableLanguagesCachedUnlockedWinRt()
+        {
+            if (WinRtCache.AvailableLanguages != null && WinRtCache.AvailableLanguages.Count > 0)
+            {
+                return WinRtCache.AvailableLanguages;
+            }
+
+            IReadOnlyList<Language> languages = OcrEngine.AvailableRecognizerLanguages;
+            if (languages != null && languages.Count > 0)
+            {
+                WinRtCache.AvailableLanguages = languages;
+                string[] tags = ExtractLanguageTagsWinRt(languages);
+                if (tags.Length > 0)
+                {
+                    Volatile.Write(ref _cachedLanguageTags, tags);
+                }
+            }
+
+            return languages;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static string[] ExtractLanguageTagsWinRt(IReadOnlyList<Language> languages)
+        {
+            if (languages == null || languages.Count == 0)
+            {
+                return new string[0];
+            }
+
+            List<string> result = new List<string>(languages.Count);
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < languages.Count; i++)
             {
@@ -268,7 +466,20 @@ namespace PcControlMcp
                 }
             }
 
-            return result;
+            return result.ToArray();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static List<string> GetAvailableLanguagesWinRt()
+        {
+            IReadOnlyList<Language> languages = GetAvailableLanguagesCachedWinRt();
+            string[] cached = Volatile.Read(ref _cachedLanguageTags);
+            if (cached != null && cached.Length > 0)
+            {
+                return new List<string>(cached);
+            }
+
+            return new List<string>(ExtractLanguageTagsWinRt(languages));
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -283,12 +494,13 @@ namespace PcControlMcp
             string languageTag)
         {
             string engineError;
-            OcrEngine engine = CreateEngineWinRt(languageTag, out engineError);
-            if (engine == null)
+            CachedOcrEngine cachedEngine = GetOrCreateEngineWinRt(languageTag, out engineError);
+            if (cachedEngine == null || cachedEngine.Engine == null)
             {
                 return CreateError(engineError, languageTag);
             }
 
+            OcrEngine engine = cachedEngine.Engine;
             string resolvedLanguage = "";
             if (engine.RecognizerLanguage != null && !string.IsNullOrEmpty(engine.RecognizerLanguage.LanguageTag))
             {
@@ -302,8 +514,27 @@ namespace PcControlMcp
             OcrResult ocrResult;
             using (SoftwareBitmap softwareBitmap = CreateSoftwareBitmapWinRt(bgraBytes, workWidth, workHeight))
             {
-                IAsyncOperation<OcrResult> recognizeOp = engine.RecognizeAsync(softwareBitmap);
-                ocrResult = WaitAsyncOperationWinRt<OcrResult>(recognizeOp, DefaultOcrTimeoutMs);
+                // WinRT OcrEngine allows only one RecognizeAsync call per instance at a time
+                // (concurrent calls on the same instance fail with E_ABORT).
+                bool lockTaken = false;
+                try
+                {
+                    Monitor.TryEnter(cachedEngine.RecognizeLock, DefaultOcrTimeoutMs, ref lockTaken);
+                    if (!lockTaken)
+                    {
+                        throw new TimeoutException("Timed out waiting for cached Windows OCR engine after " + DefaultOcrTimeoutMs + " ms.");
+                    }
+
+                    IAsyncOperation<OcrResult> recognizeOp = engine.RecognizeAsync(softwareBitmap);
+                    ocrResult = WaitAsyncOperationWinRt<OcrResult>(recognizeOp, DefaultOcrTimeoutMs);
+                }
+                finally
+                {
+                    if (lockTaken)
+                    {
+                        Monitor.Exit(cachedEngine.RecognizeLock);
+                    }
+                }
             }
 
             if (ocrResult == null)
@@ -403,70 +634,126 @@ namespace PcControlMcp
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static OcrEngine CreateEngineWinRt(string languageTag, out string error)
+        private static CachedOcrEngine StoreEngineInCacheWinRt(string cacheKey, CachedOcrEngine cachedEngine)
         {
-            error = null;
-            IReadOnlyList<Language> available = OcrEngine.AvailableRecognizerLanguages;
-
-            if (!string.IsNullOrWhiteSpace(languageTag))
+            if (cachedEngine == null || cachedEngine.Engine == null)
             {
-                string requested = languageTag.Trim();
-                if (!Language.IsWellFormed(requested))
-                {
-                    error = "Invalid BCP-47 language tag '" + requested + "'. Available OCR languages: " + FormatAvailableLanguages(available) + ".";
-                    return null;
-                }
-
-                Language exactLang = new Language(requested);
-                if (OcrEngine.IsLanguageSupported(exactLang))
-                {
-                    OcrEngine exactEngine = OcrEngine.TryCreateFromLanguage(exactLang);
-                    if (exactEngine != null)
-                    {
-                        return exactEngine;
-                    }
-                }
-
-                Language matched = FindMatchingAvailableLanguage(available, requested);
-                if (matched != null)
-                {
-                    OcrEngine matchedEngine = OcrEngine.TryCreateFromLanguage(matched);
-                    if (matchedEngine != null)
-                    {
-                        return matchedEngine;
-                    }
-                }
-
-                error = "OCR language '" + requested + "' is not installed or supported. Available OCR languages: " + FormatAvailableLanguages(available) + ".";
                 return null;
             }
 
-            OcrEngine profileEngine = OcrEngine.TryCreateFromUserProfileLanguages();
-            if (profileEngine != null)
+            if (!string.IsNullOrEmpty(cacheKey))
             {
-                return profileEngine;
+                WinRtCache.Engines[cacheKey] = cachedEngine;
             }
 
-            if (available != null)
+            Language resolvedLang = cachedEngine.Engine.RecognizerLanguage;
+            if (resolvedLang != null && !string.IsNullOrWhiteSpace(resolvedLang.LanguageTag))
             {
-                for (int i = 0; i < available.Count; i++)
+                string resolvedKey = NormalizeLanguageCacheKey(resolvedLang.LanguageTag);
+                if (!string.Equals(resolvedKey, DefaultEngineCacheKey, StringComparison.OrdinalIgnoreCase))
                 {
-                    Language candidate = available[i];
-                    if (candidate == null)
-                    {
-                        continue;
-                    }
-
-                    OcrEngine fallbackEngine = OcrEngine.TryCreateFromLanguage(candidate);
-                    if (fallbackEngine != null)
-                    {
-                        return fallbackEngine;
-                    }
+                    WinRtCache.Engines.TryAdd(resolvedKey, cachedEngine);
                 }
             }
 
-            error = "No Windows OCR language packs are installed or available. Install an OCR-capable language pack in Windows Settings > Time & language > Language & region.";
-            return null;
+            return cachedEngine;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static CachedOcrEngine GetOrCreateEngineWinRt(string languageTag, out string error)
+        {
+            error = null;
+            string cacheKey = NormalizeLanguageCacheKey(languageTag);
+
+            CachedOcrEngine cachedEngine;
+            if (WinRtCache.Engines.TryGetValue(cacheKey, out cachedEngine) && cachedEngine != null)
+            {
+                return cachedEngine;
+            }
+
+            lock (WinRtCache.SyncRoot)
+            {
+                if (WinRtCache.Engines.TryGetValue(cacheKey, out cachedEngine) && cachedEngine != null)
+                {
+                    return cachedEngine;
+                }
+
+                IReadOnlyList<Language> available = GetAvailableLanguagesCachedUnlockedWinRt();
+
+                if (!string.IsNullOrWhiteSpace(languageTag))
+                {
+                    string requested = languageTag.Trim();
+                    if (!Language.IsWellFormed(requested))
+                    {
+                        error = "Invalid BCP-47 language tag '" + requested + "'. Available OCR languages: " + FormatAvailableLanguages(available) + ".";
+                        return null;
+                    }
+
+                    Language exactLang = new Language(requested);
+                    if (OcrEngine.IsLanguageSupported(exactLang))
+                    {
+                        OcrEngine exactEngine = OcrEngine.TryCreateFromLanguage(exactLang);
+                        if (exactEngine != null)
+                        {
+                            return StoreEngineInCacheWinRt(cacheKey, new CachedOcrEngine(exactEngine));
+                        }
+                    }
+
+                    Language matched = FindMatchingAvailableLanguage(available, requested);
+                    if (matched != null)
+                    {
+                        string matchedKey = NormalizeLanguageCacheKey(matched.LanguageTag);
+                        CachedOcrEngine existingMatched;
+                        if (WinRtCache.Engines.TryGetValue(matchedKey, out existingMatched) && existingMatched != null)
+                        {
+                            return StoreEngineInCacheWinRt(cacheKey, existingMatched);
+                        }
+
+                        OcrEngine matchedEngine = OcrEngine.TryCreateFromLanguage(matched);
+                        if (matchedEngine != null)
+                        {
+                            return StoreEngineInCacheWinRt(cacheKey, new CachedOcrEngine(matchedEngine));
+                        }
+                    }
+
+                    error = "OCR language '" + requested + "' is not installed or supported. Available OCR languages: " + FormatAvailableLanguages(available) + ".";
+                    return null;
+                }
+
+                OcrEngine profileEngine = OcrEngine.TryCreateFromUserProfileLanguages();
+                if (profileEngine != null)
+                {
+                    return StoreEngineInCacheWinRt(cacheKey, new CachedOcrEngine(profileEngine));
+                }
+
+                if (available != null)
+                {
+                    for (int i = 0; i < available.Count; i++)
+                    {
+                        Language candidate = available[i];
+                        if (candidate == null)
+                        {
+                            continue;
+                        }
+
+                        string candidateKey = NormalizeLanguageCacheKey(candidate.LanguageTag);
+                        CachedOcrEngine existingCandidate;
+                        if (WinRtCache.Engines.TryGetValue(candidateKey, out existingCandidate) && existingCandidate != null)
+                        {
+                            return StoreEngineInCacheWinRt(cacheKey, existingCandidate);
+                        }
+
+                        OcrEngine fallbackEngine = OcrEngine.TryCreateFromLanguage(candidate);
+                        if (fallbackEngine != null)
+                        {
+                            return StoreEngineInCacheWinRt(cacheKey, new CachedOcrEngine(fallbackEngine));
+                        }
+                    }
+                }
+
+                error = "No Windows OCR language packs are installed or available. Install an OCR-capable language pack in Windows Settings > Time & language > Language & region.";
+                return null;
+            }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -537,16 +824,46 @@ namespace PcControlMcp
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static SoftwareBitmap CreateSoftwareBitmapWinRt(byte[] bgraBytes, int width, int height)
         {
+            Func<byte[], IBuffer> asBuffer = WinRtCache.AsBufferDelegate;
+            if (asBuffer != null)
+            {
+                try
+                {
+                    // AsBuffer wraps bgraBytes without an extra allocation/copy; CreateCopyFromBuffer
+                    // copies pixel data synchronously into the SoftwareBitmap before returning.
+                    IBuffer buffer = asBuffer(bgraBytes);
+                    if (buffer != null)
+                    {
+                        SoftwareBitmap bitmap = SoftwareBitmap.CreateCopyFromBuffer(
+                            buffer,
+                            BitmapPixelFormat.Bgra8,
+                            width,
+                            height,
+                            BitmapAlphaMode.Ignore);
+                        GC.KeepAlive(buffer);
+                        GC.KeepAlive(bgraBytes);
+                        return bitmap;
+                    }
+                }
+                catch
+                {
+                    // Fall back to DataWriter path below if AsBuffer projection fails.
+                }
+            }
+
             using (DataWriter writer = new DataWriter())
             {
                 writer.WriteBytes(bgraBytes);
-                IBuffer buffer = writer.DetachBuffer();
-                return SoftwareBitmap.CreateCopyFromBuffer(
-                    buffer,
+                IBuffer fallbackBuffer = writer.DetachBuffer();
+                SoftwareBitmap bitmap = SoftwareBitmap.CreateCopyFromBuffer(
+                    fallbackBuffer,
                     BitmapPixelFormat.Bgra8,
                     width,
                     height,
                     BitmapAlphaMode.Ignore);
+                GC.KeepAlive(fallbackBuffer);
+                GC.KeepAlive(bgraBytes);
+                return bitmap;
             }
         }
 

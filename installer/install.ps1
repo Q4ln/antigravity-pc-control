@@ -58,7 +58,7 @@ if (-not (Test-Path $TargetDir)) {
 }
 
 # Copy static plugin files and subdirectories
-$itemsToCopy = @("plugin.json", "mcp_config.json", "README.md", "build.ps1", "assets", "skills", "src")
+$itemsToCopy = @("plugin.json", "mcp_config.json", "README.md", "build.ps1", "agents", "assets", "skills", "src")
 foreach ($item in $itemsToCopy) {
     $srcPath = Join-Path $sourceDir $item
     if (Test-Path $srcPath) {
