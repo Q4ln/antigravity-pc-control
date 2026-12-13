@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pc-control-desktop": {
+      "command": "bin\\pc-control-mcp.exe",
+      "args": []
+    }
+  }
+}

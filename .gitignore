@@ -1,0 +1,6 @@
+dist/
+bin/*.old*.exe
+bin/*.tmp.exe
+*.user
+.vs/
+Thumbs.db
