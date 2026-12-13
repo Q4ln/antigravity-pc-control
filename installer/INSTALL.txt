@@ -1,10 +1,10 @@
-PC Control Plugin for Antigravity (v1.0.0) - Windows 64-bit
+PC Control Plugin for Antigravity (v1.1.0) - Windows 64-bit
 ===========================================================
 
 QUICK INSTALL (4 options):
 
 1. Single-File Installer (easiest, if downloaded separately):
-   Download "pc-control-v1.0.0-installer.exe" from:
+   Download "pc-control-v1.1.0-installer.exe" from:
    https://github.com/Q4ln/antigravity-pc-control/releases/latest
    and double-click it.
    Flags: --rebuild (compile from embedded C# sources), --uninstall, --target <dir>, --quiet
@@ -26,9 +26,10 @@ QUICK INSTALL (4 options):
 
 UNINSTALL:
    Run: powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
-   Or:  .\pc-control-v1.0.0-installer.exe --uninstall
+   Or:  .\pc-control-v1.1.0-installer.exe --uninstall
    Or remove it from Antigravity's Customizations page.
 
-See pc-control\README.md for full 16-tool documentation (UI refs, Set-of-Mark
-screenshots, native Windows OCR, smart waits, clipboard, background mode, and
-user failsafe notes).
+See pc-control\README.md for full 16-tool documentation (global Ctrl+Shift+F12
+kill switch, protected-app guard, compact OCR/UI output, visual click highlight
+and cursor restore, UI refs, Set-of-Mark screenshots, native Windows OCR, smart
+waits, clipboard, background mode, and user failsafe notes).

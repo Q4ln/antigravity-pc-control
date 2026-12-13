@@ -1,8 +1,8 @@
 {
   "name": "pc-control",
   "displayName": "PC Control",
-  "description": "Control your Windows PC with window/app management, Windows UI Automation with element refs, Set-of-Mark annotated screenshots, native Windows OCR, smart screen-diff waits, clipboard access, background non-focus-stealing mode, batch action macros with user failsafe, mouse, keyboard, and hotkeys via a native local MCP server.",
-  "version": "1.0.0",
+  "description": "Control your Windows PC with window/app management, Windows UI Automation with element refs, Set-of-Mark annotated screenshots, native Windows OCR, smart screen-diff waits, clipboard access, background non-focus-stealing mode, batch action macros with a global Ctrl+Shift+F12 kill switch, visual click highlight/cursor restore, protected-app guard, mouse, keyboard, and hotkeys via a native local MCP server.",
+  "version": "1.1.0",
   "homepage": "https://github.com/Q4ln/antigravity-pc-control",
   "repository": "https://github.com/Q4ln/antigravity-pc-control",
   "logo": "assets/logo.svg",

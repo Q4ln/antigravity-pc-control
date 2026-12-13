@@ -14,7 +14,7 @@ namespace PcControlInstaller
     {
         private const string ResourceName = "pc-control-payload.zip";
         private const string PluginDisplayName = "PC Control";
-        private const string PluginVersion = "1.0.0";
+        private const string PluginVersion = "1.1.0";
         private const string DefaultDirName = "pc-control";
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -236,7 +236,7 @@ namespace PcControlInstaller
 
             if (rebuild)
             {
-                WriteColor("Compiling bin\\pc-control-mcp.exe from source (src\\PcControlMcp.cs + src\\OcrEngine.cs)...", ConsoleColor.Cyan);
+                WriteColor("Compiling bin\\pc-control-mcp.exe from source (src\\PcControlMcp.cs + src\\OcrEngine.cs + src\\SafetyOverlay.cs)...", ConsoleColor.Cyan);
                 RunBuildScript(Path.Combine(targetDir, "build.ps1"));
             }
 

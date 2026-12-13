@@ -81,7 +81,7 @@ $sourceExe = Join-Path $sourceDir "bin\pc-control-mcp.exe"
 $needsUpgradeRestart = $false
 
 if ($Rebuild -or (-not (Test-Path $sourceExe))) {
-    Write-Host "Building native MCP server from source (src\PcControlMcp.cs + src\OcrEngine.cs)..." -ForegroundColor Cyan
+    Write-Host "Building native MCP server from source (src\PcControlMcp.cs + src\OcrEngine.cs + src\SafetyOverlay.cs)..." -ForegroundColor Cyan
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $TargetDir "build.ps1")
     if ($LASTEXITCODE -ne 0) {
         throw "Build failed with exit code $LASTEXITCODE."

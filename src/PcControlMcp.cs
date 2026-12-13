@@ -20,7 +20,7 @@ namespace PcControlMcp
     internal static class Program
     {
         private const string ServerName = "pc-control-desktop";
-        private const string ServerVersion = "1.0.0";
+        private const string ServerVersion = "1.1.0";
         private const string DefaultProtocolVersion = "2024-11-05";
 
         private static Rectangle _lastCaptureRect = Rectangle.Empty;
@@ -59,6 +59,8 @@ namespace PcControlMcp
             {
                 return RunSelfTest();
             }
+
+            KillSwitch.Start();
 
             UTF8Encoding utf8NoBom = new UTF8Encoding(false);
             using (StreamReader reader = new StreamReader(Console.OpenStandardInput(), utf8NoBom))
@@ -288,7 +290,8 @@ namespace PcControlMcp
                     { "x", Prop("integer", "For 'move_resize': target left pixel coordinate.") },
                     { "y", Prop("integer", "For 'move_resize': target top pixel coordinate.") },
                     { "width", Prop("integer", "For 'move_resize': target width in pixels.") },
-                    { "height", Prop("integer", "For 'move_resize': target height in pixels.") }
+                    { "height", Prop("integer", "For 'move_resize': target height in pixels.") },
+                    { "allow_protected", Prop("boolean", "Allow acting on protected apps (password managers, OS security prompts). Default false; pass true only with explicit user permission.") }
                 }, new[] { "action" })
             ));
 
@@ -309,6 +312,7 @@ namespace PcControlMcp
                     { "control_type", Prop("string", "Control type filter, e.g. 'Button', 'Edit', 'MenuItem', 'CheckBox', 'RadioButton', 'ComboBox', 'TabItem', 'ListItem', 'Hyperlink'.") },
                     { "index", Prop("integer", "Zero-based match index when multiple elements match (default 0).") },
                     { "interactive_only", Prop("boolean", "For 'inspect': return only interactive controls (default true).") },
+                    { "compact", Prop("boolean", "For 'inspect': if true, return compact single-line text entries in 'lines' instead of verbose 'elements' objects (default false; cuts payload size ~75%).") },
                     { "max_depth", Prop("integer", "Maximum UIA tree depth for BFS traversal (default 8, max 20).") },
                     { "max_elements", Prop("integer", "Maximum elements returned by 'inspect' (default 80, max 300).") },
                     { "timeout_ms", Prop("integer", "Time budget in ms: default 2500 (max 10000) for inspect/click/etc., or wait timeout default 15000 (max 60000) for action='wait'.") },
@@ -320,10 +324,13 @@ namespace PcControlMcp
                     { "use_invoke", Prop("boolean", "For 'click': try UIA InvokePattern/TogglePattern before physical mouse click (default false; physical click is more reliable across Qt/Electron).") },
                     { "button", EnumProp("For 'click': mouse button ('left', 'right', 'middle').", new[] { "left", "right", "middle" }) },
                     { "clicks", Prop("integer", "For 'click': click count 1..3 (default 1).") },
+                    { "restore_cursor", Prop("boolean", "For foreground 'click': restore mouse cursor to its prior position after clicking (default false).") },
+                    { "highlight", Prop("boolean", "For foreground 'click': flash a brief non-blocking visual click highlight ring at the click point (default true; disable via PC_CONTROL_HIGHLIGHT=0).") },
                     { "text", Prop("string", "For 'set_text': text to enter.") },
                     { "clear_first", Prop("boolean", "For 'set_text': clear existing text first (default true).") },
                     { "press_enter", Prop("boolean", "For 'set_text': press Enter after entering text (default false).") },
-                    { "wait_after_ms", Prop("integer", "Optional pause in ms after acting (0..30000).") }
+                    { "wait_after_ms", Prop("integer", "Optional pause in ms after acting (0..30000).") },
+                    { "allow_protected", Prop("boolean", "Allow inspecting or interacting with protected apps (password managers, OS security prompts). Default false.") }
                 }, new[] { "action" })
             ));
 
@@ -335,6 +342,7 @@ namespace PcControlMcp
                     { "action", EnumProp("Operation: 'read' (default), 'find_text', 'click_text', 'wait_text', or 'languages'.", new[] { "read", "find_text", "click_text", "wait_text", "languages" }) },
                     { "window", WindowSelectorSchema("Capture and OCR a specific window.") },
                     { "active_window", Prop("boolean", "Capture and OCR only the active foreground window.") },
+                    { "client_area", Prop("boolean", "When capturing a window/active_window, crop to its inner client area (excludes local titlebar/borders — ideal for RDP/VM windows). Default false.") },
                     { "region", ObjProp("Capture and OCR a specific rectangular region in physical virtual-screen pixels.", new Dictionary<string, object>
                         {
                             { "x", Prop("integer", "Left pixel coordinate.") },
@@ -354,7 +362,12 @@ namespace PcControlMcp
                     { "poll_ms", Prop("integer", "For 'wait_text': polling interval in milliseconds (default 300).") },
                     { "button", EnumProp("For 'click_text': mouse button ('left', 'right', 'middle').", new[] { "left", "right", "middle" }) },
                     { "clicks", Prop("integer", "For 'click_text': click count 1..3 (default 1).") },
-                    { "wait_after_ms", Prop("integer", "For 'click_text': optional pause in ms after clicking (0..30000).") }
+                    { "compact", Prop("boolean", "For 'read': if true (default) and include_words=false, omit bounding boxes and per-word arrays from 'lines' (saves ~70-90% tokens).") },
+                    { "include_words", Prop("boolean", "For 'read': if true, include full bounding boxes and per-word 'words' arrays in 'lines' (default false).") },
+                    { "restore_cursor", Prop("boolean", "For foreground 'click_text': restore mouse cursor to its prior position after clicking (default false).") },
+                    { "highlight", Prop("boolean", "For foreground 'click_text': flash a brief non-blocking visual click highlight ring at the click point (default true; disable via PC_CONTROL_HIGHLIGHT=0).") },
+                    { "wait_after_ms", Prop("integer", "For 'click_text': optional pause in ms after clicking (0..30000).") },
+                    { "allow_protected", Prop("boolean", "Allow capturing or clicking protected apps (password managers, OS security prompts). Default false.") }
                 }, null)
             ));
 
@@ -370,6 +383,7 @@ namespace PcControlMcp
                     { "poll_ms", Prop("integer", "Polling interval in milliseconds (default 150).") },
                     { "window", WindowSelectorSchema("Monitor a specific window.") },
                     { "active_window", Prop("boolean", "Monitor only the active foreground window.") },
+                    { "client_area", Prop("boolean", "When monitoring a window/active_window, crop to its inner client area (excludes titlebar/borders). Default false.") },
                     { "region", ObjProp("Monitor a specific rectangular region in physical virtual-screen pixels.", new Dictionary<string, object>
                         {
                             { "x", Prop("integer", "Left pixel coordinate.") },
@@ -379,7 +393,8 @@ namespace PcControlMcp
                         }, new[] { "x", "y", "width", "height" }) },
                     { "monitor", Prop("integer", "Zero-based monitor index. Omit for primary monitor.") },
                     { "use_print_window", Prop("boolean", "When monitoring a window, use Win32 PrintWindow instead of screen BitBlt.") },
-                    { "screenshot_after", Prop("boolean", "If true, capture and return a screenshot after waiting completes (default false).") }
+                    { "screenshot_after", Prop("boolean", "If true, capture and return a screenshot after waiting completes (default false).") },
+                    { "allow_protected", Prop("boolean", "Allow monitoring protected apps (password managers, OS security prompts). Default false.") }
                 }, null)
             ));
 
@@ -405,17 +420,23 @@ namespace PcControlMcp
                         "items", Dict("type", "object")
                     ) },
                     { "stop_on_error", Prop("boolean", "Stop executing remaining actions if any step fails (default true).") },
-                    { "failsafe", Prop("boolean", "Abort immediately if cursor enters top-left corner or user moves cursor > 120px away since the previous automated mouse step (default true).") },
+                    { "failsafe", Prop("boolean", "Abort immediately if cursor enters top-left corner or user moves cursor > 120px away since the previous automated mouse step (default true). Global kill-switch Ctrl+Shift+F12 always aborts.") },
+                    { "restore_cursor", Prop("boolean", "Default restore_cursor for foreground click steps in this batch unless overridden on a step (default false).") },
+                    { "highlight", Prop("boolean", "Default visual click highlight for foreground click steps in this batch unless overridden on a step (default true).") },
+                    { "allow_protected", Prop("boolean", "Default allow_protected inherited by child steps and trailing screenshot unless overridden (default false).") },
                     { "default_delay_ms", Prop("integer", "Optional pause in ms inserted between actions (default 0, max 5000).") },
                     { "screenshot_after", Prop("boolean", "If true, capture and return a screenshot after all actions complete (default false).") },
-                    { "screenshot_options", ObjProp("Optional parameters for the trailing screenshot (same as take_screenshot: active_window, window, max_width, format, quality, draw_cursor, annotate_ui, annotate_max_elements, save_path, wait_ms).", new Dictionary<string, object>
+                    { "screenshot_options", ObjProp("Optional parameters for the trailing screenshot (same as take_screenshot: active_window, window, client_area, max_width, format, quality, draw_cursor, grid, grid_step, annotate_ui, annotate_max_elements, save_path, wait_ms).", new Dictionary<string, object>
                         {
                             { "active_window", Prop("boolean", "Capture only the active foreground window.") },
                             { "window", WindowSelectorSchema("Capture a specific window.") },
+                            { "client_area", Prop("boolean", "Crop captured window to its inner client area (excludes titlebar/borders).") },
                             { "max_width", Prop("integer", "Max output width (default 1280, 0 for native).") },
                             { "format", EnumProp("Image format.", new[] { "jpeg", "png" }) },
                             { "quality", Prop("integer", "JPEG quality 1-100.") },
                             { "draw_cursor", Prop("boolean", "Draw cursor marker.") },
+                            { "grid", Prop("boolean", "Overlay a translucent 0..1000 normalized coordinate grid (ideal for RDP/VM/game canvases).") },
+                            { "grid_step", Prop("integer", "Grid line spacing in 0..1000 normalized units (default 100, range 50..500).") },
                             { "annotate_ui", Prop("boolean", "Draw Set-of-Mark UI boxes/numbers and return ui_elements with refs.") },
                             { "annotate_max_elements", Prop("integer", "Max UI elements to annotate (default 60, max 150).") },
                             { "save_path", Prop("string", "Optional save path.") },
@@ -440,6 +461,7 @@ namespace PcControlMcp
                 {
                     { "active_window", Prop("boolean", "If true, capture only the currently active foreground window's bounds (avoids black margins around smaller/game windows and tracks window moves).") },
                     { "window", WindowSelectorSchema("Capture a specific window's bounds by hwnd/pid/process/title_contains.") },
+                    { "client_area", Prop("boolean", "When capturing a window/active_window, crop strictly to its inner client area (excludes local titlebar/borders — ideal for mstsc RDP/VM windows). Default false.") },
                     { "focus_first", Prop("boolean", "When 'window' is specified, bring it to foreground before capturing (default false).") },
                     { "use_print_window", Prop("boolean", "When capturing a window, try Win32 PrintWindow instead of screen BitBlt (useful for partially obscured standard windows; keep false for DirectX games).") },
                     { "monitor", Prop("integer", "Zero-based monitor index from get_screen_info. Omit for primary monitor.") },
@@ -456,9 +478,12 @@ namespace PcControlMcp
                     { "format", EnumProp("Image format: 'jpeg' (default, smaller) or 'png' (lossless).", new[] { "jpeg", "png" }) },
                     { "quality", Prop("integer", "JPEG quality 1-100 (default 80). Ignored for PNG.") },
                     { "draw_cursor", Prop("boolean", "If true (default), draw a visible high-contrast marker at the current mouse cursor position.") },
+                    { "grid", Prop("boolean", "If true, overlay a translucent 0..1000 normalized coordinate grid with labeled ticks along the edges for pinpoint clicking on RDP, VM, or game canvases (default false).") },
+                    { "grid_step", Prop("integer", "Grid line spacing in 0..1000 normalized units when grid=true (default 100, range 50..500).") },
                     { "annotate_ui", Prop("boolean", "If true, overlay Set-of-Mark color-coded UI bounding boxes and numbered tags (1, 2, 3...), populate short-lived element refs ('e1', 'e2'...), and include ui_elements in metadata (default false).") },
                     { "annotate_max_elements", Prop("integer", "Maximum interactive UI elements to annotate when annotate_ui=true (default 60, max 150).") },
-                    { "save_path", Prop("string", "Optional absolute file path to also save the screenshot image on disk.") }
+                    { "save_path", Prop("string", "Optional absolute file path to also save the screenshot image on disk.") },
+                    { "allow_protected", Prop("boolean", "Allow capturing protected apps (password managers, OS security prompts). Default false.") }
                 }, null)
             ));
 
@@ -473,6 +498,7 @@ namespace PcControlMcp
                     { "relative", Prop("boolean", "If true, send raw relative MOUSEEVENTF_MOVE deltas (dx=x, dy=y) for DirectInput/3D games.") },
                     { "active_window", Prop("boolean", "When normalized=true, resolve 0..1000 relative to the current active window's live bounds.") },
                     { "window", WindowSelectorSchema("Optional target window for normalized coordinates or focus_first.") },
+                    { "client_area", Prop("boolean", "When resolving normalized coords against window/active_window, use its inner client area instead of outer frame (default false).") },
                     { "focus_first", Prop("boolean", "Focus target window before moving (default false).") },
                     { "monitor", Prop("integer", "Optional monitor index when normalized=true.") },
                     { "duration_ms", Prop("integer", "Optional smooth movement duration in milliseconds (default 0 for immediate).") }
@@ -489,13 +515,17 @@ namespace PcControlMcp
                     { "normalized", Prop("boolean", "If true, interpret x and y as 0..1000 relative to last screenshot or target window.") },
                     { "active_window", Prop("boolean", "When normalized=true, resolve 0..1000 relative to the active window's live bounds.") },
                     { "window", WindowSelectorSchema("Optional target window: resolves normalized coords against its live bounds and optionally focuses it.") },
+                    { "client_area", Prop("boolean", "When resolving normalized coords against window/active_window, use its inner client area instead of outer frame (default false).") },
                     { "focus_first", Prop("boolean", "When 'window' is provided, bring it to foreground before clicking (default true when window is set and background=false).") },
                     { "background", Prop("boolean", "If true (requires 'window' selector), send Win32 PostMessage click to window client coordinates without moving the cursor or stealing focus.") },
                     { "monitor", Prop("integer", "Optional monitor index when normalized=true.") },
                     { "button", EnumProp("Mouse button: 'left' (default), 'right', or 'middle'.", new[] { "left", "right", "middle" }) },
                     { "clicks", Prop("integer", "Number of clicks: 1 (default), 2 (double-click), or 3 (triple-click).") },
                     { "action", EnumProp("Button action: 'click' (default), 'down' (press and hold), or 'up' (release).", new[] { "click", "down", "up" }) },
-                    { "wait_after_ms", Prop("integer", "Optional pause in ms after clicking (0..30000).") }
+                    { "restore_cursor", Prop("boolean", "For foreground clicks: restore mouse cursor to its prior position after clicking (default false).") },
+                    { "highlight", Prop("boolean", "For foreground clicks: flash a brief non-blocking visual click highlight ring at the click point (default true; disable via PC_CONTROL_HIGHLIGHT=0).") },
+                    { "wait_after_ms", Prop("integer", "Optional pause in ms after clicking (0..30000).") },
+                    { "allow_protected", Prop("boolean", "Allow clicking protected apps (password managers, OS security prompts). Default false.") }
                 }, null)
             ));
 
@@ -511,11 +541,13 @@ namespace PcControlMcp
                     { "normalized", Prop("boolean", "If true, interpret coordinates as 0..1000 relative to the last screenshot region or target window.") },
                     { "active_window", Prop("boolean", "When normalized=true, resolve against active window bounds.") },
                     { "window", WindowSelectorSchema("Optional target window.") },
+                    { "client_area", Prop("boolean", "When resolving normalized coords against window/active_window, use its inner client area instead of outer frame (default false).") },
                     { "monitor", Prop("integer", "Optional monitor index when normalized=true.") },
                     { "button", EnumProp("Mouse button to hold during drag: 'left' (default), 'right', or 'middle'.", new[] { "left", "right", "middle" }) },
                     { "duration_ms", Prop("integer", "Total drag duration in milliseconds (default 250).") },
                     { "steps", Prop("integer", "Number of intermediate interpolation steps (default 12).") },
-                    { "failsafe", Prop("boolean", "Abort drag and release button if cursor enters top-left corner or user moves cursor > 120px away during interpolation (default true).") }
+                    { "failsafe", Prop("boolean", "Abort drag and release button if cursor enters top-left corner or user moves cursor > 120px away during interpolation (default true). Global kill-switch Ctrl+Shift+F12 always aborts.") },
+                    { "allow_protected", Prop("boolean", "Allow dragging on protected apps (password managers, OS security prompts). Default false.") }
                 }, new[] { "start_x", "start_y", "end_x", "end_y" })
             ));
 
@@ -531,23 +563,29 @@ namespace PcControlMcp
                     { "normalized", Prop("boolean", "If true, interpret x and y as 0..1000.") },
                     { "active_window", Prop("boolean", "When normalized=true, resolve against active window bounds.") },
                     { "window", WindowSelectorSchema("Optional target window.") },
-                    { "monitor", Prop("integer", "Optional monitor index when normalized=true.") }
+                    { "client_area", Prop("boolean", "When resolving normalized coords against window/active_window, use its inner client area instead of outer frame (default false).") },
+                    { "monitor", Prop("integer", "Optional monitor index when normalized=true.") },
+                    { "allow_protected", Prop("boolean", "Allow scrolling protected apps (password managers, OS security prompts). Default false.") }
                 }, null)
             ));
 
             tools.Add(MakeTool(
                 "type_text",
-                "Type Unicode text into the focused (or specified) window using Win32 SendInput (layout-independent) or instant clipboard paste (paste=true, preserving prior clipboard text). Supports clear_first and press_enter.",
+                "Type text into the focused (or specified) window via Win32 Unicode SendInput (default), hardware scan codes (mode='scancode' or scancode=true — works in xrdp, VM consoles, and remote login screens), or instant clipboard paste (mode='paste' or paste=true, with RDP-safe restore delay). Supports clear_first and press_enter.",
                 Schema(new Dictionary<string, object>
                 {
                     { "text", Prop("string", "The exact text to type.") },
-                    { "interval_ms", Prop("integer", "Delay between characters in ms when paste=false (default 5).") },
-                    { "paste", Prop("boolean", "If true, paste instantly via Ctrl+V while preserving previous clipboard text (great for long paths/text).") },
+                    { "mode", EnumProp("Typing mode: 'unicode' (default, layout-independent KEYEVENTF_UNICODE), 'scancode' (hardware scan codes via VkKeyScanEx — reliable in xrdp/VM consoles/login screens where Unicode input is dropped), or 'paste' (instant Ctrl+V preserving prior clipboard). Overrides paste/scancode flags when set.", new[] { "unicode", "scancode", "paste" }) },
+                    { "scancode", Prop("boolean", "Shortcut for mode='scancode' (send hardware scan codes via VkKeyScanEx; falls back to Unicode for unmappable characters).") },
+                    { "interval_ms", Prop("integer", "Delay between characters in ms when not pasting (default 5).") },
+                    { "paste", Prop("boolean", "Shortcut for mode='paste': paste instantly via Ctrl+V while preserving previous clipboard text.") },
+                    { "paste_restore_delay_ms", Prop("integer", "When pasting, ms to wait after Ctrl+V before restoring prior clipboard (-1 or omit = auto: 300ms for remote/RDP apps like mstsc, 60ms otherwise; 0 = do not restore previous clipboard; max 5000).") },
                     { "clear_first", Prop("boolean", "If true, send Ctrl+A then Backspace before typing.") },
                     { "press_enter", Prop("boolean", "If true, press Enter after typing.") },
                     { "window", WindowSelectorSchema("Optional window to focus (or target in background mode) before typing.") },
                     { "background", Prop("boolean", "If true (requires 'window' selector), send Win32 PostMessage WM_CHAR directly to the window or its focused child edit handle without stealing focus.") },
-                    { "wait_after_ms", Prop("integer", "Optional pause in ms after typing (0..30000).") }
+                    { "wait_after_ms", Prop("integer", "Optional pause in ms after typing (0..30000).") },
+                    { "allow_protected", Prop("boolean", "Allow typing into protected apps (password managers, OS security prompts). Default false.") }
                 }, new[] { "text" })
             ));
 
@@ -564,7 +602,8 @@ namespace PcControlMcp
                     { "scancode", Prop("boolean", "If true, send hardware scan code (KEYEVENTF_SCANCODE, wVk=0) for DirectInput-only games.") },
                     { "window", WindowSelectorSchema("Optional window to focus (or target in background mode) before sending the key.") },
                     { "background", Prop("boolean", "If true (requires 'window' selector), send Win32 PostMessage WM_KEYDOWN/WM_KEYUP directly to the window without stealing focus.") },
-                    { "wait_after_ms", Prop("integer", "Optional pause in ms after pressing (0..30000).") }
+                    { "wait_after_ms", Prop("integer", "Optional pause in ms after pressing (0..30000).") },
+                    { "allow_protected", Prop("boolean", "Allow sending keys to protected apps (password managers, OS security prompts). Default false.") }
                 }, new[] { "key" })
             ));
 
@@ -578,7 +617,8 @@ namespace PcControlMcp
                     { "hold_ms", Prop("integer", "Hold duration in ms (default 30).") },
                     { "scancode", Prop("boolean", "If true, send hardware scan codes for DirectInput games.") },
                     { "window", WindowSelectorSchema("Optional window to focus before sending the hotkey.") },
-                    { "wait_after_ms", Prop("integer", "Optional pause in ms after hotkey (0..30000).") }
+                    { "wait_after_ms", Prop("integer", "Optional pause in ms after hotkey (0..30000).") },
+                    { "allow_protected", Prop("boolean", "Allow sending hotkeys to protected apps (password managers, OS security prompts). Default false.") }
                 }, null)
             ));
 
@@ -602,6 +642,12 @@ namespace PcControlMcp
             if (string.IsNullOrEmpty(name))
             {
                 return ToolError("Missing required 'name' parameter.");
+            }
+
+            KillSwitch.ResetForCall();
+            if (KillSwitch.IsAborted())
+            {
+                return BuildKillSwitchAbortResult(null);
             }
 
             try
@@ -666,6 +712,56 @@ namespace PcControlMcp
             public bool? IsElevated;
         }
 
+        private static readonly HashSet<string> RemoteCanvasProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "mstsc",
+            "msrdc",
+            "vmconnect",
+            "vmware",
+            "vmware-vmx",
+            "virtualboxvm",
+            "vncviewer",
+            "tvnviewer",
+            "rustdesk",
+            "parsec",
+            "anydesk",
+            "teamviewer",
+            "wfica32",
+            "cdviewer"
+        };
+
+        private static bool IsRemoteCanvasProcess(string processName)
+        {
+            if (string.IsNullOrWhiteSpace(processName))
+            {
+                return false;
+            }
+            string clean = processName.Trim();
+            if (clean.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                clean = clean.Substring(0, clean.Length - 4);
+            }
+            return RemoteCanvasProcesses.Contains(clean);
+        }
+
+        private static string GetRemoteCanvasHint(string processName)
+        {
+            return "Target process '" + (processName ?? "") + "' is a remote display/VM canvas; UI Automation only sees the local viewer frame, not controls inside the remote desktop. Use ocr(client_area=true) or take_screenshot(client_area=true, grid=true) with normalized mouse_click, and type_text(mode='scancode') or paste=true for typing.";
+        }
+
+        private static Rectangle GetWindowTargetRect(WindowEntry w, bool clientArea)
+        {
+            if (w == null)
+            {
+                return Rectangle.Empty;
+            }
+            if (clientArea && w.ClientBounds.Width > 0 && w.ClientBounds.Height > 0)
+            {
+                return ClampRectToVirtualScreen(w.ClientBounds);
+            }
+            return ClampRectToVirtualScreen(w.Bounds);
+        }
+
         private static Dictionary<string, object> WindowEntryToDict(WindowEntry w)
         {
             if (w == null)
@@ -682,6 +778,11 @@ namespace PcControlMcp
             d["is_active"] = w.IsActive;
             d["is_minimized"] = w.IsMinimized;
             d["is_maximized"] = w.IsMaximized;
+            d["is_protected"] = ProtectedApps.IsProtectedProcess(w.ProcessName);
+            if (IsRemoteCanvasProcess(w.ProcessName))
+            {
+                d["is_remote_canvas"] = true;
+            }
             if (w.IsElevated.HasValue)
             {
                 d["is_elevated"] = w.IsElevated.Value;
@@ -722,6 +823,13 @@ namespace PcControlMcp
             if (target == null)
             {
                 return ToolError("No visible window matched the selector.");
+            }
+
+            bool allowProtected = GetBool(args, "allow_protected", false);
+            string protErr = CheckProtectedWindow(target, allowProtected);
+            if (protErr != null)
+            {
+                return ToolError(protErr);
             }
 
             if (action == "focus")
@@ -778,7 +886,10 @@ namespace PcControlMcp
                 Stopwatch sw = Stopwatch.StartNew();
                 while (sw.ElapsedMilliseconds < 1500 && Native.IsWindow(target.Hwnd))
                 {
-                    Thread.Sleep(50);
+                    if (!KillSwitch.SleepInterruptible(50))
+                    {
+                        return BuildKillSwitchAbortResult(Dict("action", "close", "hwnd", target.Hwnd.ToInt64(), "pid", target.Pid));
+                    }
                 }
                 bool closed = !Native.IsWindow(target.Hwnd);
                 if (!closed && force && target.Pid > 0)
@@ -867,6 +978,10 @@ namespace PcControlMcp
                 Stopwatch sw = Stopwatch.StartNew();
                 while (sw.ElapsedMilliseconds <= waitMs)
                 {
+                    if (KillSwitch.IsAborted())
+                    {
+                        return BuildKillSwitchAbortResult(Dict("path", resolvedPath, "pid", launchedPid, "elapsed_ms", (int)sw.ElapsedMilliseconds));
+                    }
                     foundWindow = FindFirstMatchingWindow(waitSel);
                     if (foundWindow == null && !hasCustomFilter && !isUrl)
                     {
@@ -881,7 +996,10 @@ namespace PcControlMcp
                     {
                         break;
                     }
-                    Thread.Sleep(150);
+                    if (!KillSwitch.SleepInterruptible(150))
+                    {
+                        return BuildKillSwitchAbortResult(Dict("path", resolvedPath, "pid", launchedPid, "elapsed_ms", (int)sw.ElapsedMilliseconds));
+                    }
                 }
 
                 if (foundWindow != null && focus)
@@ -925,15 +1043,26 @@ namespace PcControlMcp
             int timeoutMs = ClampInt(GetInt(args, "timeout_ms", 15000), 0, 60000);
             int pollMs = ClampInt(GetInt(args, "poll_ms", 200), 50, 2000);
             bool focus = GetBool(args, "focus", false);
+            bool allowProtected = GetBool(args, "allow_protected", false);
 
             Stopwatch sw = Stopwatch.StartNew();
             while (true)
             {
+                if (KillSwitch.IsAborted())
+                {
+                    return BuildKillSwitchAbortResult(Dict("matched", false, "state", state, "elapsed_ms", (int)sw.ElapsedMilliseconds));
+                }
+
                 WindowEntry w = FindFirstMatchingWindow(args);
                 if (state == "exists" && w != null)
                 {
                     if (focus)
                     {
+                        string protErr = CheckProtectedWindow(w, allowProtected);
+                        if (protErr != null)
+                        {
+                            return ToolError(protErr);
+                        }
                         FocusWindowHandle(w.Hwnd);
                         w = GetWindowEntry(w.Hwnd) ?? w;
                     }
@@ -952,7 +1081,11 @@ namespace PcControlMcp
                 {
                     return ToolJson(Dict("ok", false, "matched", false, "timed_out", true, "state", state, "elapsed_ms", (int)sw.ElapsedMilliseconds));
                 }
-                Thread.Sleep(pollMs);
+                int sleepMs = Math.Min(pollMs, Math.Max(20, timeoutMs - (int)sw.ElapsedMilliseconds));
+                if (!KillSwitch.SleepInterruptible(sleepMs))
+                {
+                    return BuildKillSwitchAbortResult(Dict("matched", false, "state", state, "elapsed_ms", (int)sw.ElapsedMilliseconds));
+                }
             }
         }
 
@@ -1322,6 +1455,7 @@ namespace PcControlMcp
             }
 
             bool background = GetBool(args, "background", false);
+            bool allowProtected = GetBool(args, "allow_protected", false);
             string refId;
             string refErr;
             bool hasRef = TryParseRefId(args, out refId, out refErr);
@@ -1339,6 +1473,12 @@ namespace PcControlMcp
                 if (!ResolveUiRef(refId, action == "scroll_into_view", out chosen, out targetWin, out resolveErr))
                 {
                     return ToolError(resolveErr);
+                }
+
+                string protErr = CheckProtectedWindow(targetWin, allowProtected);
+                if (protErr != null)
+                {
+                    return ToolError(protErr);
                 }
 
                 bool defaultFocusRef = !background && (action != "scroll_into_view");
@@ -1370,6 +1510,12 @@ namespace PcControlMcp
                     {
                         return ToolError("No active foreground window found.");
                     }
+                }
+
+                string protErr = CheckProtectedWindow(targetWin, allowProtected);
+                if (protErr != null)
+                {
+                    return ToolError(protErr);
                 }
 
                 bool defaultFocus = !background && (action != "inspect") && (action != "scroll_into_view");
@@ -1416,19 +1562,48 @@ namespace PcControlMcp
 
                 if (action == "inspect")
                 {
+                    bool compact = GetBool(args, "compact", false);
+                    bool isRemoteCanvas = IsRemoteCanvasProcess(targetWin.ProcessName);
                     PopulateUiRefCache(targetWin.Hwnd, inspectWinRect, matches);
+                    if (compact)
+                    {
+                        List<string> lines = new List<string>(matches.Count);
+                        for (int i = 0; i < matches.Count; i++)
+                        {
+                            lines.Add(FormatUiMatchCompact(matches[i]));
+                        }
+                        Dictionary<string, object> compactRes = Dict(
+                            "ok", true,
+                            "compact", true,
+                            "window", WindowEntryToDict(targetWin),
+                            "count", lines.Count,
+                            "truncated", timedOut || lines.Count >= maxElements,
+                            "lines", lines
+                        );
+                        if (isRemoteCanvas)
+                        {
+                            compactRes["hint"] = GetRemoteCanvasHint(targetWin.ProcessName);
+                        }
+                        return ToolJson(compactRes);
+                    }
+
                     List<object> items = new List<object>();
                     for (int i = 0; i < matches.Count; i++)
                     {
                         items.Add(UiMatchToDict(matches[i], inspectWinRect));
                     }
-                    return ToolJson(Dict(
+                    Dictionary<string, object> inspectRes = Dict(
                         "ok", true,
                         "window", WindowEntryToDict(targetWin),
                         "count", items.Count,
                         "truncated", timedOut || items.Count >= maxElements,
                         "elements", items
-                    ));
+                    );
+                    if (isRemoteCanvas)
+                    {
+                        inspectRes["hint"] = GetRemoteCanvasHint(targetWin.ProcessName);
+                    }
+                    return ToolJson(inspectRes);
                 }
 
                 if (matches.Count == 0)
@@ -1451,6 +1626,8 @@ namespace PcControlMcp
                 bool useInvoke = GetBool(args, "use_invoke", background);
                 string button = (GetString(args, "button", "left") ?? "left").Trim().ToLowerInvariant();
                 int clicks = ClampInt(GetInt(args, "clicks", 1), 1, 5);
+                bool restoreCursor = GetBool(args, "restore_cursor", false);
+                bool highlight = GetBool(args, "highlight", true);
                 string methodUsed = "mouse_click";
 
                 bool hasValidBounds = chosen.Bounds.Width > 0 && chosen.Bounds.Height > 0;
@@ -1458,7 +1635,10 @@ namespace PcControlMcp
                 {
                     if (button == "left" && clicks == 1 && TryInvokeUiElement(chosen.Element, out methodUsed))
                     {
-                        if (waitAfterMs > 0) Thread.Sleep(waitAfterMs);
+                        if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
+                        {
+                            return BuildKillSwitchAbortResult(Dict("background", true, "method", methodUsed));
+                        }
                         RefreshUiMatch(chosen);
                         return ToolJson(Dict("ok", true, "background", true, "method", methodUsed, "element", UiMatchToDict(chosen, winRect)));
                     }
@@ -1467,7 +1647,10 @@ namespace PcControlMcp
                     Point bgClient;
                     if (TryBackgroundClickUiElement(chosen, targetWin.Hwnd, button, clicks, out methodUsed, out bgHwnd, out bgClient))
                     {
-                        if (waitAfterMs > 0) Thread.Sleep(waitAfterMs);
+                        if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
+                        {
+                            return BuildKillSwitchAbortResult(Dict("background", true, "method", methodUsed));
+                        }
                         RefreshUiMatch(chosen);
                         return ToolJson(Dict(
                             "ok", true,
@@ -1485,7 +1668,10 @@ namespace PcControlMcp
                 {
                     if (TryInvokeUiElement(chosen.Element, out methodUsed))
                     {
-                        if (waitAfterMs > 0) Thread.Sleep(waitAfterMs);
+                        if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
+                        {
+                            return BuildKillSwitchAbortResult(Dict("method", methodUsed));
+                        }
                         RefreshUiMatch(chosen);
                         return ToolJson(Dict("ok", true, "method", methodUsed, "element", UiMatchToDict(chosen, winRect)));
                     }
@@ -1498,29 +1684,60 @@ namespace PcControlMcp
 
                 int cx = chosen.Bounds.X + chosen.Bounds.Width / 2;
                 int cy = chosen.Bounds.Y + chosen.Bounds.Height / 2;
+                string ptProtErr = CheckProtectedAtPoint(cx, cy, allowProtected);
+                if (ptProtErr != null)
+                {
+                    return ToolError(ptProtErr);
+                }
+
+                Native.POINT origCursor = GetCursorPosition();
+                bool cursorRestored = false;
                 try
                 {
-                    ClickAtPoint(cx, cy, button, clicks, "click");
+                    ClickAtPoint(cx, cy, button, clicks, "click", highlight);
                 }
                 catch
                 {
                     if (!useInvoke && TryInvokeUiElement(chosen.Element, out methodUsed))
                     {
-                        if (waitAfterMs > 0) Thread.Sleep(waitAfterMs);
+                        if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
+                        {
+                            return BuildKillSwitchAbortResult(Dict("method", methodUsed));
+                        }
                         RefreshUiMatch(chosen);
                         return ToolJson(Dict("ok", true, "method", methodUsed, "element", UiMatchToDict(chosen, winRect)));
                     }
                     throw;
                 }
-                if (waitAfterMs > 0) Thread.Sleep(waitAfterMs);
+
+                if (restoreCursor)
+                {
+                    bool sleptRestore = KillSwitch.SleepInterruptible(25);
+                    MoveMouseTo(origCursor.X, origCursor.Y);
+                    cursorRestored = true;
+                    if (!sleptRestore)
+                    {
+                        return BuildKillSwitchAbortResult(Dict("method", methodUsed, "clicked", PointToDict(cx, cy), "cursor_restored", true));
+                    }
+                }
+
+                if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
+                {
+                    return BuildKillSwitchAbortResult(Dict("method", methodUsed, "clicked", PointToDict(cx, cy)));
+                }
                 RefreshUiMatch(chosen);
 
-                return ToolJson(Dict(
+                Dictionary<string, object> clickRes = Dict(
                     "ok", true,
                     "method", methodUsed,
                     "clicked", PointToDict(cx, cy),
                     "element", UiMatchToDict(chosen, winRect)
-                ));
+                );
+                if (cursorRestored)
+                {
+                    clickRes["cursor_restored"] = true;
+                }
+                return ToolJson(clickRes);
             }
 
             if (action == "set_text")
@@ -1573,7 +1790,10 @@ namespace PcControlMcp
                 if (!setViaPattern && background)
                 {
                     IntPtr editHwnd = GetUiElementTargetHandle(chosen.Element, targetWin.Hwnd);
-                    BackgroundTypeTextToHandle(editHwnd, text, clearFirst, pressEnter, 2);
+                    if (!BackgroundTypeTextToHandle(editHwnd, text, clearFirst, pressEnter, 2))
+                    {
+                        return BuildKillSwitchAbortResult(Dict("background", true, "method", "win32_postmessage_char"));
+                    }
                     methodUsed = "win32_postmessage_char";
                     setViaPattern = true;
                 }
@@ -1600,10 +1820,16 @@ namespace PcControlMcp
                         SendVirtualKeyTap(0x08, 20, false);
                         Thread.Sleep(25);
                     }
-                    TypeTextInternal(text, 3, false, pressEnter);
+                    if (!TypeTextInternal(text, 3, false, pressEnter))
+                    {
+                        return BuildKillSwitchAbortResult(Dict("background", false, "method", methodUsed));
+                    }
                 }
 
-                if (waitAfterMs > 0) Thread.Sleep(waitAfterMs);
+                if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
+                {
+                    return BuildKillSwitchAbortResult(Dict("background", background, "method", methodUsed));
+                }
                 RefreshUiMatch(chosen);
                 return ToolJson(Dict("ok", true, "background", background, "method", methodUsed, "length", text.Length, "pressed_enter", pressEnter, "element", UiMatchToDict(chosen, winRect)));
             }
@@ -1660,7 +1886,10 @@ namespace PcControlMcp
                     }
                 }
 
-                if (waitAfterMs > 0) Thread.Sleep(waitAfterMs);
+                if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
+                {
+                    return BuildKillSwitchAbortResult(Dict("action", "select", "background", background, "method", methodUsed));
+                }
                 RefreshUiMatch(chosen);
                 return ToolJson(Dict("ok", true, "action", "select", "background", background, "method", methodUsed, "element", UiMatchToDict(chosen, winRect)));
             }
@@ -1754,7 +1983,10 @@ namespace PcControlMcp
                     }
                 }
 
-                if (waitAfterMs > 0) Thread.Sleep(waitAfterMs);
+                if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
+                {
+                    return BuildKillSwitchAbortResult(Dict("action", "toggle", "background", background, "method", methodUsed));
+                }
                 RefreshUiMatch(chosen);
                 Dictionary<string, object> toggleRes = Dict(
                     "ok", true,
@@ -1801,7 +2033,10 @@ namespace PcControlMcp
                     }
                 }
 
-                Thread.Sleep(Math.Max(50, waitAfterMs));
+                if (!KillSwitch.SleepInterruptible(Math.Max(50, waitAfterMs)))
+                {
+                    return BuildKillSwitchAbortResult(Dict("action", "scroll_into_view", "method", methodUsed));
+                }
                 RefreshUiMatch(chosen);
                 if (!string.IsNullOrEmpty(chosen.RefId))
                 {
@@ -1841,6 +2076,7 @@ namespace PcControlMcp
             int index = Math.Max(0, GetInt(args, "index", 0));
             bool interactiveOnly = GetBool(args, "interactive_only", false);
             bool focusFirst = GetBool(args, "focus_first", false);
+            bool allowProtected = GetBool(args, "allow_protected", false);
 
             string refId;
             string refErr;
@@ -1866,12 +2102,25 @@ namespace PcControlMcp
 
             while (true)
             {
+                if (KillSwitch.IsAborted())
+                {
+                    return BuildKillSwitchAbortResult(Dict("matched", false, "state", state, "elapsed_ms", (int)sw.ElapsedMilliseconds));
+                }
+
                 if (hasRef)
                 {
                     UiMatch m;
                     WindowEntry refWin;
                     string resolveErr;
                     bool alive = ResolveUiRef(refId, false, out m, out refWin, out resolveErr);
+                    if (refWin != null)
+                    {
+                        string protErr = CheckProtectedWindow(refWin, allowProtected);
+                        if (protErr != null)
+                        {
+                            return ToolError(protErr);
+                        }
+                    }
                     if (state == "gone" && !alive)
                     {
                         return ToolJson(Dict("ok", true, "matched", true, "state", state, "ref", refId, "elapsed_ms", (int)sw.ElapsedMilliseconds));
@@ -1909,6 +2158,12 @@ namespace PcControlMcp
                     }
                     else
                     {
+                        string protErr = CheckProtectedWindow(targetWin, allowProtected);
+                        if (protErr != null)
+                        {
+                            return ToolError(protErr);
+                        }
+
                         int remaining = Math.Max(300, timeoutMs - (int)sw.ElapsedMilliseconds);
                         int bfsBudget = Math.Min(2000, remaining);
                         bool timedOut;
@@ -1950,7 +2205,10 @@ namespace PcControlMcp
                 }
 
                 int sleepTime = Math.Min(pollMs, Math.Max(20, timeoutMs - (int)sw.ElapsedMilliseconds));
-                Thread.Sleep(sleepTime);
+                if (!KillSwitch.SleepInterruptible(sleepTime))
+                {
+                    return BuildKillSwitchAbortResult(Dict("matched", false, "state", state, "elapsed_ms", (int)sw.ElapsedMilliseconds));
+                }
             }
         }
 
@@ -2064,6 +2322,86 @@ namespace PcControlMcp
                 d["window_norm"] = PointToDict(nx, ny);
             }
             return d;
+        }
+
+        private static string EscapeCompactText(string text, int maxLen)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            StringBuilder sb = new StringBuilder(Math.Min(text.Length, maxLen + 4));
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (sb.Length >= maxLen)
+                {
+                    sb.Append("...");
+                    break;
+                }
+                char c = text[i];
+                if (c == '"') sb.Append("\\\"");
+                else if (c == '\r' || c == '\n' || c == '\t') sb.Append(' ');
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        private static string FormatUiMatchCompact(UiMatch m)
+        {
+            StringBuilder sb = new StringBuilder(96);
+            if (!string.IsNullOrEmpty(m.RefId))
+            {
+                sb.Append('[').Append(m.RefId).Append("] ");
+            }
+            string ct = !string.IsNullOrEmpty(m.ControlTypeName) ? m.ControlTypeName : "Element";
+            sb.Append(ct);
+
+            if (!string.IsNullOrEmpty(m.Name))
+            {
+                sb.Append(" \"").Append(EscapeCompactText(m.Name, 80)).Append('"');
+            }
+            if (!string.IsNullOrEmpty(m.AutomationId))
+            {
+                sb.Append(" id=").Append(EscapeCompactText(m.AutomationId, 48));
+            }
+            if (m.Bounds.Width > 0 && m.Bounds.Height > 0)
+            {
+                int cx = m.Bounds.X + m.Bounds.Width / 2;
+                int cy = m.Bounds.Y + m.Bounds.Height / 2;
+                sb.Append(" @(").Append(cx.ToString(CultureInfo.InvariantCulture)).Append(',').Append(cy.ToString(CultureInfo.InvariantCulture)).Append(')');
+            }
+            sb.Append(m.IsEnabled ? " enabled" : " disabled");
+            if (m.IsPassword)
+            {
+                sb.Append(" password");
+            }
+            if (m.IsChecked != null)
+            {
+                if (m.IsChecked == "on") sb.Append(" checked");
+                else if (m.IsChecked == "off") sb.Append(" unchecked");
+                else sb.Append(" checked=").Append(m.IsChecked);
+            }
+            if (m.IsSelected.HasValue && m.IsSelected.Value)
+            {
+                sb.Append(" selected");
+            }
+            if (m.IsExpanded != null)
+            {
+                if (m.IsExpanded is bool)
+                {
+                    sb.Append(((bool)m.IsExpanded) ? " expanded" : " collapsed");
+                }
+                else
+                {
+                    sb.Append(" expanded=").Append(Convert.ToString(m.IsExpanded, CultureInfo.InvariantCulture));
+                }
+            }
+            if (m.IsPassword)
+            {
+                sb.Append(" val=\"[REDACTED]\"");
+            }
+            else if (!string.IsNullOrEmpty(m.Value))
+            {
+                sb.Append(" val=\"").Append(EscapeCompactText(m.Value, 60)).Append('"');
+            }
+            return sb.ToString();
         }
 
         private sealed class UiBfsNode
@@ -2312,6 +2650,7 @@ namespace PcControlMcp
             string query = GetString(args, "text", null);
             bool exact = GetBool(args, "exact", false);
             int index = Math.Max(0, GetInt(args, "index", 0));
+            bool allowProtected = GetBool(args, "allow_protected", false);
 
             if ((action == "find_text" || action == "click_text" || action == "wait_text") && string.IsNullOrWhiteSpace(query))
             {
@@ -2326,18 +2665,31 @@ namespace PcControlMcp
 
                 while (true)
                 {
+                    if (KillSwitch.IsAborted())
+                    {
+                        return BuildKillSwitchAbortResult(Dict("action", "wait_text", "matched", false, "query", query, "elapsed_ms", (int)sw.ElapsedMilliseconds));
+                    }
+
                     Rectangle wRect;
                     string wTarget;
                     IntPtr wPrintHwnd;
                     WindowEntry wWin;
                     string wErr;
-                    if (!ResolveCaptureTarget(args, false, false, out wRect, out wTarget, out wPrintHwnd, out wWin, out wErr))
+                    bool wBlocked;
+                    if (!ResolveCaptureTarget(args, false, false, allowProtected, out wRect, out wTarget, out wPrintHwnd, out wWin, out wErr, out wBlocked))
                     {
+                        if (wBlocked)
+                        {
+                            return ToolError(wErr);
+                        }
                         if (sw.ElapsedMilliseconds >= timeoutMs)
                         {
                             return ToolJson(Dict("ok", false, "action", "wait_text", "matched", false, "timed_out", true, "query", query, "elapsed_ms", (int)sw.ElapsedMilliseconds, "error", wErr));
                         }
-                        Thread.Sleep(Math.Min(pollMs, Math.Max(30, timeoutMs - (int)sw.ElapsedMilliseconds)));
+                        if (!KillSwitch.SleepInterruptible(Math.Min(pollMs, Math.Max(30, timeoutMs - (int)sw.ElapsedMilliseconds))))
+                        {
+                            return BuildKillSwitchAbortResult(Dict("action", "wait_text", "matched", false, "query", query, "elapsed_ms", (int)sw.ElapsedMilliseconds));
+                        }
                         continue;
                     }
 
@@ -2347,6 +2699,11 @@ namespace PcControlMcp
                     {
                         bmpSize = bmp.Size;
                         page = NativeOcr.RecognizeBitmap(bmp, language);
+                    }
+
+                    if (KillSwitch.IsAborted())
+                    {
+                        return BuildKillSwitchAbortResult(Dict("action", "wait_text", "matched", false, "query", query, "elapsed_ms", (int)sw.ElapsedMilliseconds));
                     }
 
                     if (page == null || !page.Ok)
@@ -2390,7 +2747,10 @@ namespace PcControlMcp
                         ));
                     }
 
-                    Thread.Sleep(Math.Min(pollMs, Math.Max(30, timeoutMs - (int)sw.ElapsedMilliseconds)));
+                    if (!KillSwitch.SleepInterruptible(Math.Min(pollMs, Math.Max(30, timeoutMs - (int)sw.ElapsedMilliseconds))))
+                    {
+                        return BuildKillSwitchAbortResult(Dict("action", "wait_text", "matched", false, "query", query, "elapsed_ms", (int)sw.ElapsedMilliseconds));
+                    }
                 }
             }
 
@@ -2402,7 +2762,8 @@ namespace PcControlMcp
             IntPtr printWindowHwnd;
             WindowEntry capturedWin;
             string targetErr;
-            if (!ResolveCaptureTarget(args, false, defaultFocus, out captureRect, out captureTarget, out printWindowHwnd, out capturedWin, out targetErr))
+            bool targetBlocked;
+            if (!ResolveCaptureTarget(args, false, defaultFocus, allowProtected, out captureRect, out captureTarget, out printWindowHwnd, out capturedWin, out targetErr, out targetBlocked))
             {
                 return ToolError(targetErr);
             }
@@ -2422,6 +2783,10 @@ namespace PcControlMcp
 
             if (action == "read")
             {
+                bool includeWords = GetBool(args, "include_words", false);
+                bool compact = GetBool(args, "compact", true);
+                bool useCompact = compact && !includeWords;
+
                 List<object> lineDicts = new List<object>();
                 if (ocrRes.Lines != null)
                 {
@@ -2429,26 +2794,34 @@ namespace PcControlMcp
                     {
                         OcrLineResult line = ocrRes.Lines[i];
                         Rectangle lineScreen = BitmapRectToScreen(line.Bounds, captureRect, capturedBmpSize);
-                        List<object> wordDicts = new List<object>();
-                        if (line.Words != null)
+                        if (useCompact)
                         {
-                            for (int w = 0; w < line.Words.Count; w++)
-                            {
-                                OcrWordResult word = line.Words[w];
-                                Rectangle wordScreen = BitmapRectToScreen(word.Bounds, captureRect, capturedBmpSize);
-                                Dictionary<string, object> wd = OcrRectToDict(word.Text ?? "", wordScreen, captureRect);
-                                wordDicts.Add(wd);
-                            }
+                            lineDicts.Add(OcrLineToCompactDict(line.Text ?? "", lineScreen, captureRect));
                         }
-                        Dictionary<string, object> ld = OcrRectToDict(line.Text ?? "", lineScreen, captureRect);
-                        ld["words"] = wordDicts;
-                        lineDicts.Add(ld);
+                        else
+                        {
+                            List<object> wordDicts = new List<object>();
+                            if (line.Words != null)
+                            {
+                                for (int w = 0; w < line.Words.Count; w++)
+                                {
+                                    OcrWordResult word = line.Words[w];
+                                    Rectangle wordScreen = BitmapRectToScreen(word.Bounds, captureRect, capturedBmpSize);
+                                    Dictionary<string, object> wd = OcrRectToDict(word.Text ?? "", wordScreen, captureRect);
+                                    wordDicts.Add(wd);
+                                }
+                            }
+                            Dictionary<string, object> ld = OcrRectToDict(line.Text ?? "", lineScreen, captureRect);
+                            ld["words"] = wordDicts;
+                            lineDicts.Add(ld);
+                        }
                     }
                 }
 
                 Dictionary<string, object> res = Dict(
                     "ok", true,
                     "action", "read",
+                    "compact", useCompact,
                     "language", ocrRes.Language ?? "",
                     "target", captureTarget,
                     "region", RectToDict(captureRect),
@@ -2459,6 +2832,10 @@ namespace PcControlMcp
                 if (capturedWin != null)
                 {
                     res["captured_window"] = WindowEntryToDict(capturedWin);
+                    if (GetBool(args, "client_area", false))
+                    {
+                        res["client_area"] = true;
+                    }
                 }
                 return ToolJson(res);
             }
@@ -2498,8 +2875,11 @@ namespace PcControlMcp
             string button = (GetString(args, "button", "left") ?? "left").Trim().ToLowerInvariant();
             int clicks = ClampInt(GetInt(args, "clicks", 1), 1, 5);
             int waitAfterMs = ClampInt(GetInt(args, "wait_after_ms", 0), 0, 30000);
+            bool restoreCursor = GetBool(args, "restore_cursor", false);
+            bool highlight = GetBool(args, "highlight", true);
 
             bool usedBackground = false;
+            bool cursorRestored = false;
             if (background)
             {
                 if (capturedWin == null)
@@ -2513,15 +2893,31 @@ namespace PcControlMcp
             }
             else
             {
-                ClickAtPoint(cx, cy, button, clicks, "click");
+                string ptProtErr = CheckProtectedAtPoint(cx, cy, allowProtected);
+                if (ptProtErr != null)
+                {
+                    return ToolError(ptProtErr);
+                }
+                Native.POINT origCursor = GetCursorPosition();
+                ClickAtPoint(cx, cy, button, clicks, "click", highlight);
+                if (restoreCursor)
+                {
+                    bool sleptRestore = KillSwitch.SleepInterruptible(25);
+                    MoveMouseTo(origCursor.X, origCursor.Y);
+                    cursorRestored = true;
+                    if (!sleptRestore)
+                    {
+                        return BuildKillSwitchAbortResult(Dict("action", "click_text", "query", query, "clicked", PointToDict(cx, cy), "cursor_restored", true));
+                    }
+                }
             }
 
-            if (waitAfterMs > 0)
+            if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
             {
-                Thread.Sleep(waitAfterMs);
+                return BuildKillSwitchAbortResult(Dict("action", "click_text", "query", query, "clicked", PointToDict(cx, cy)));
             }
 
-            return ToolJson(Dict(
+            Dictionary<string, object> clickTextRes = Dict(
                 "ok", true,
                 "action", "click_text",
                 "query", query,
@@ -2533,7 +2929,12 @@ namespace PcControlMcp
                 "clicked", PointToDict(cx, cy),
                 "match", foundDicts[index],
                 "total_matches", foundMatches.Count
-            ));
+            );
+            if (cursorRestored)
+            {
+                clickTextRes["cursor_restored"] = true;
+            }
+            return ToolJson(clickTextRes);
         }
 
         private static Rectangle BitmapRectToScreen(Rectangle bmpRect, Rectangle captureRect, Size bmpSize)
@@ -2549,6 +2950,23 @@ namespace PcControlMcp
             int w = Math.Max(1, (int)Math.Round(bmpRect.Width * sx));
             int h = Math.Max(1, (int)Math.Round(bmpRect.Height * sy));
             return new Rectangle(x, y, w, h);
+        }
+
+        private static Dictionary<string, object> OcrLineToCompactDict(string text, Rectangle screenBounds, Rectangle captureRect)
+        {
+            int cx = screenBounds.X + screenBounds.Width / 2;
+            int cy = screenBounds.Y + screenBounds.Height / 2;
+            Dictionary<string, object> d = Dict(
+                "text", text,
+                "center", PointToDict(cx, cy)
+            );
+            if (captureRect.Width > 1 && captureRect.Height > 1)
+            {
+                int nx = ClampInt((int)Math.Round(((cx - captureRect.X) * 1000.0) / (captureRect.Width - 1)), 0, 1000);
+                int ny = ClampInt((int)Math.Round(((cy - captureRect.Y) * 1000.0) / (captureRect.Height - 1)), 0, 1000);
+                d["window_norm"] = PointToDict(nx, ny);
+            }
+            return d;
         }
 
         private static Dictionary<string, object> OcrRectToDict(string text, Rectangle screenBounds, Rectangle captureRect)
@@ -2789,13 +3207,16 @@ namespace PcControlMcp
             int timeoutMs = ClampInt(GetInt(args, "timeout_ms", 15000), 0, 60000);
             int pollMs = ClampInt(GetInt(args, "poll_ms", 150), 30, 5000);
             bool screenshotAfter = GetBool(args, "screenshot_after", false);
+            bool allowProtected = GetBool(args, "allow_protected", false);
+            bool clientArea = GetBool(args, "client_area", false);
 
             Rectangle captureRect;
             string captureTarget;
             IntPtr printWindowHwnd;
             WindowEntry capturedWin;
             string targetErr;
-            if (!ResolveCaptureTarget(args, false, false, out captureRect, out captureTarget, out printWindowHwnd, out capturedWin, out targetErr))
+            bool targetBlocked;
+            if (!ResolveCaptureTarget(args, false, false, allowProtected, out captureRect, out captureTarget, out printWindowHwnd, out capturedWin, out targetErr, out targetBlocked))
             {
                 return ToolError(targetErr);
             }
@@ -2810,6 +3231,11 @@ namespace PcControlMcp
 
             while (true)
             {
+                if (KillSwitch.IsAborted())
+                {
+                    return BuildKillSwitchAbortResult(Dict("mode", mode, "elapsed_ms", (int)sw.ElapsedMilliseconds, "frames_checked", framesChecked, "target", captureTarget));
+                }
+
                 if (sw.ElapsedMilliseconds >= timeoutMs)
                 {
                     break;
@@ -2817,7 +3243,10 @@ namespace PcControlMcp
 
                 int remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
                 int sleepMs = Math.Min(pollMs, Math.Max(20, remaining));
-                Thread.Sleep(sleepMs);
+                if (!KillSwitch.SleepInterruptible(sleepMs))
+                {
+                    return BuildKillSwitchAbortResult(Dict("mode", mode, "elapsed_ms", (int)sw.ElapsedMilliseconds, "frames_checked", framesChecked, "target", captureTarget));
+                }
 
                 // Re-resolve dynamic window bounds if tracking a window
                 if (capturedWin != null)
@@ -2825,7 +3254,7 @@ namespace PcControlMcp
                     WindowEntry refreshedWin = GetWindowEntry(capturedWin.Hwnd);
                     if (refreshedWin != null)
                     {
-                        Rectangle liveRect = ClampRectToVirtualScreen(refreshedWin.Bounds);
+                        Rectangle liveRect = GetWindowTargetRect(refreshedWin, clientArea);
                         if (liveRect.Width > 0 && liveRect.Height > 0)
                         {
                             captureRect = liveRect;
@@ -2880,11 +3309,15 @@ namespace PcControlMcp
             summary["frames_checked"] = framesChecked;
             summary["target"] = captureTarget;
             summary["region"] = RectToDict(captureRect);
+            if (clientArea && capturedWin != null)
+            {
+                summary["client_area"] = true;
+            }
 
             if (screenshotAfter)
             {
                 Dictionary<string, object> shotOpts = new Dictionary<string, object>();
-                string[] copyKeys = new[] { "window", "active_window", "region", "monitor", "use_print_window" };
+                string[] copyKeys = new[] { "window", "active_window", "client_area", "region", "monitor", "use_print_window", "allow_protected" };
                 for (int i = 0; i < copyKeys.Length; i++)
                 {
                     if (args.ContainsKey(copyKeys[i]) && args[copyKeys[i]] != null)
@@ -3112,6 +3545,7 @@ namespace PcControlMcp
 
             if (cur.X <= vs.Left + 2 && cur.Y <= vs.Top + 2)
             {
+                KillSwitch.ReleaseAllHeldInputs();
                 reason = string.Format(
                     CultureInfo.InvariantCulture,
                     "Emergency failsafe triggered: cursor entered top-left corner ({0}, {1}).",
@@ -3127,6 +3561,7 @@ namespace PcControlMcp
                 double dist = Math.Sqrt(dx * dx + dy * dy);
                 if (dist > 120.0)
                 {
+                    KillSwitch.ReleaseAllHeldInputs();
                     reason = string.Format(
                         CultureInfo.InvariantCulture,
                         "Emergency failsafe triggered: user moved cursor {0}px away from expected position ({1},{2} -> {3},{4}).",
@@ -3157,6 +3592,12 @@ namespace PcControlMcp
 
             bool stopOnError = GetBool(args, "stop_on_error", true);
             bool failsafe = GetBool(args, "failsafe", true);
+            bool hasTopRestoreCursor = args.ContainsKey("restore_cursor") && args["restore_cursor"] != null;
+            bool topRestoreCursor = GetBool(args, "restore_cursor", false);
+            bool hasTopHighlight = args.ContainsKey("highlight") && args["highlight"] != null;
+            bool topHighlight = GetBool(args, "highlight", true);
+            bool hasTopAllowProtected = args.ContainsKey("allow_protected") && args["allow_protected"] != null;
+            bool topAllowProtected = GetBool(args, "allow_protected", false);
             int defaultDelayMs = ClampInt(GetInt(args, "default_delay_ms", 0), 0, 5000);
             bool screenshotAfter = GetBool(args, "screenshot_after", false);
             Dictionary<string, object> screenshotOpts = GetDict(args, "screenshot_options") ?? new Dictionary<string, object>();
@@ -3170,11 +3611,23 @@ namespace PcControlMcp
 
             for (int i = 0; i < actions.Count; i++)
             {
+                if (KillSwitch.IsAborted())
+                {
+                    KillSwitch.ReleaseAllHeldInputs();
+                    abortedByUser = true;
+                    abortReason = !string.IsNullOrEmpty(KillSwitch.AbortReason)
+                        ? KillSwitch.AbortReason
+                        : ("Aborted by user kill-switch (" + KillSwitch.HotkeyLabel + ").");
+                    hadError = true;
+                    break;
+                }
+
                 if (failsafe)
                 {
                     string fsReason;
                     if (CheckUserFailsafe(hadAutomatedMouseStep, out fsReason))
                     {
+                        KillSwitch.ReleaseAllHeldInputs();
                         abortedByUser = true;
                         abortReason = fsReason;
                         hadError = true;
@@ -3185,10 +3638,35 @@ namespace PcControlMcp
                 Dictionary<string, object> step = actions[i];
                 string stepType = (GetString(step, "type", "") ?? "").Trim().ToLowerInvariant();
                 Dictionary<string, object> stepArgs = step;
+                bool clonedStep = false;
+
                 if ((stepType == "drag" || stepType == "mouse_drag") && !step.ContainsKey("failsafe"))
                 {
                     stepArgs = CloneDict(step);
+                    clonedStep = true;
                     stepArgs["failsafe"] = failsafe;
+                }
+
+                bool isClickStep = stepType == "click" || stepType == "mouse_click" || stepType == "ui_click" || stepType == "ocr_click" ||
+                                   (stepType == "ocr" && string.Equals(GetString(step, "action", ""), "click_text", StringComparison.OrdinalIgnoreCase));
+                if (isClickStep)
+                {
+                    if (hasTopRestoreCursor && !step.ContainsKey("restore_cursor"))
+                    {
+                        if (!clonedStep) { stepArgs = CloneDict(step); clonedStep = true; }
+                        stepArgs["restore_cursor"] = topRestoreCursor;
+                    }
+                    if (hasTopHighlight && !step.ContainsKey("highlight"))
+                    {
+                        if (!clonedStep) { stepArgs = CloneDict(step); clonedStep = true; }
+                        stepArgs["highlight"] = topHighlight;
+                    }
+                }
+
+                if (hasTopAllowProtected && !step.ContainsKey("allow_protected"))
+                {
+                    if (!clonedStep) { stepArgs = CloneDict(step); clonedStep = true; }
+                    stepArgs["allow_protected"] = topAllowProtected;
                 }
 
                 long moveSeqBefore = _programmaticMoveSeq;
@@ -3219,10 +3697,12 @@ namespace PcControlMcp
                 stepResults.Add(entry);
 
                 Dictionary<string, object> payloadDict = parsedPayload as Dictionary<string, object>;
-                if (payloadDict != null && GetBool(payloadDict, "aborted_by_user", false))
+                if ((payloadDict != null && GetBool(payloadDict, "aborted_by_user", false)) || KillSwitch.IsAborted())
                 {
+                    KillSwitch.ReleaseAllHeldInputs();
                     abortedByUser = true;
-                    abortReason = GetString(payloadDict, "abort_reason", "User failsafe triggered during action.");
+                    abortReason = (payloadDict != null ? GetString(payloadDict, "abort_reason", null) : null)
+                        ?? (!string.IsNullOrEmpty(KillSwitch.AbortReason) ? KillSwitch.AbortReason : "User failsafe triggered during action.");
                     hadError = true;
                     break;
                 }
@@ -3242,7 +3722,16 @@ namespace PcControlMcp
 
                 if (defaultDelayMs > 0 && i < actions.Count - 1)
                 {
-                    Thread.Sleep(defaultDelayMs);
+                    if (!KillSwitch.SleepInterruptible(defaultDelayMs))
+                    {
+                        KillSwitch.ReleaseAllHeldInputs();
+                        abortedByUser = true;
+                        abortReason = !string.IsNullOrEmpty(KillSwitch.AbortReason)
+                            ? KillSwitch.AbortReason
+                            : ("Aborted by user kill-switch (" + KillSwitch.HotkeyLabel + ").");
+                        hadError = true;
+                        break;
+                    }
                 }
             }
 
@@ -3260,7 +3749,13 @@ namespace PcControlMcp
 
             if (screenshotAfter && !abortedByUser)
             {
-                Dictionary<string, object> shotResp = ExecuteTakeScreenshot(screenshotOpts);
+                Dictionary<string, object> effectiveShotOpts = screenshotOpts;
+                if (hasTopAllowProtected && !screenshotOpts.ContainsKey("allow_protected"))
+                {
+                    effectiveShotOpts = CloneDict(screenshotOpts);
+                    effectiveShotOpts["allow_protected"] = topAllowProtected;
+                }
+                Dictionary<string, object> shotResp = ExecuteTakeScreenshot(effectiveShotOpts);
                 bool shotErr = GetBool(shotResp, "isError", false);
                 if (!shotErr)
                 {
@@ -3466,12 +3961,17 @@ namespace PcControlMcp
             }
 
             Native.POINT cursor = GetCursorPosition();
+            List<string> protectedApps = ProtectedApps.GetProtectedProcessList() ?? new List<string>();
             Dictionary<string, object> result = new Dictionary<string, object>();
             result["virtual_screen"] = RectToDict(SystemInformation.VirtualScreen);
             result["monitors"] = monitors;
             result["cursor"] = PointToDict(cursor.X, cursor.Y);
             result["active_window"] = GetActiveWindowInfo();
             result["last_capture_region"] = RectToDict(_lastCaptureRect);
+            result["kill_switch_hotkey"] = KillSwitch.HotkeyLabel;
+            result["kill_switch_registered"] = KillSwitch.HotkeyRegistered;
+            result["protected_apps_count"] = protectedApps.Count;
+            result["protected_apps"] = protectedApps;
 
             if (includeWindows)
             {
@@ -3490,20 +3990,24 @@ namespace PcControlMcp
             Dictionary<string, object> args,
             bool allowAllMonitors,
             bool defaultFocusWindow,
+            bool allowProtected,
             out Rectangle captureRect,
             out string captureTarget,
             out IntPtr printWindowHwnd,
             out WindowEntry capturedWin,
-            out string errorMsg)
+            out string errorMsg,
+            out bool isProtectedBlock)
         {
             captureRect = Rectangle.Empty;
             captureTarget = null;
             printWindowHwnd = IntPtr.Zero;
             capturedWin = null;
             errorMsg = null;
+            isProtectedBlock = false;
 
             bool activeWindowOnly = GetBool(args, "active_window", false);
             Dictionary<string, object> windowSel = GetDict(args, "window");
+            bool clientArea = GetBool(args, "client_area", false);
             bool focusFirst = GetBool(args, "focus_first", defaultFocusWindow);
             bool usePrintWindow = GetBool(args, "use_print_window", false);
             bool allMonitors = allowAllMonitors && GetBool(args, "all_monitors", false);
@@ -3512,6 +4016,13 @@ namespace PcControlMcp
 
             if (regionDict != null)
             {
+                string fgProtErr = CheckProtectedForeground(allowProtected);
+                if (fgProtErr != null)
+                {
+                    errorMsg = fgProtErr;
+                    isProtectedBlock = true;
+                    return false;
+                }
                 int rx = GetRequiredInt(regionDict, "x");
                 int ry = GetRequiredInt(regionDict, "y");
                 int rw = GetRequiredInt(regionDict, "width");
@@ -3534,13 +4045,20 @@ namespace PcControlMcp
                     errorMsg = "No visible window matched 'window' selector.";
                     return false;
                 }
+                string protErr = CheckProtectedWindow(capturedWin, allowProtected);
+                if (protErr != null)
+                {
+                    errorMsg = protErr;
+                    isProtectedBlock = true;
+                    return false;
+                }
                 if (focusFirst)
                 {
                     FocusWindowHandle(capturedWin.Hwnd);
                     Thread.Sleep(60);
                     capturedWin = GetWindowEntry(capturedWin.Hwnd) ?? capturedWin;
                 }
-                captureRect = ClampRectToVirtualScreen(capturedWin.Bounds);
+                captureRect = GetWindowTargetRect(capturedWin, clientArea);
                 if (captureRect.Width <= 0 || captureRect.Height <= 0)
                 {
                     errorMsg = "Matched window has invalid or off-screen bounds (it may be minimized).";
@@ -3563,7 +4081,14 @@ namespace PcControlMcp
                     errorMsg = "No active foreground window found.";
                     return false;
                 }
-                captureRect = ClampRectToVirtualScreen(capturedWin.Bounds);
+                string protErr = CheckProtectedWindow(capturedWin, allowProtected);
+                if (protErr != null)
+                {
+                    errorMsg = protErr;
+                    isProtectedBlock = true;
+                    return false;
+                }
+                captureRect = GetWindowTargetRect(capturedWin, clientArea);
                 if (captureRect.Width <= 0 || captureRect.Height <= 0)
                 {
                     captureRect = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds : SystemInformation.VirtualScreen;
@@ -3574,6 +4099,14 @@ namespace PcControlMcp
                     printWindowHwnd = capturedWin.Hwnd;
                 }
                 return true;
+            }
+
+            string defaultFgProtErr = CheckProtectedForeground(allowProtected);
+            if (defaultFgProtErr != null)
+            {
+                errorMsg = defaultFgProtErr;
+                isProtectedBlock = true;
+                return false;
             }
 
             if (allMonitors)
@@ -3609,18 +4142,22 @@ namespace PcControlMcp
         private static Dictionary<string, object> ExecuteTakeScreenshot(Dictionary<string, object> args)
         {
             int waitMs = ClampInt(GetInt(args, "wait_ms", 0), 0, 30000);
-            if (waitMs > 0)
+            if (waitMs > 0 && !KillSwitch.SleepInterruptible(waitMs))
             {
-                Thread.Sleep(waitMs);
+                return BuildKillSwitchAbortResult(null);
             }
 
             int maxWidth = GetInt(args, "max_width", 1280);
             string format = (GetString(args, "format", "jpeg") ?? "jpeg").Trim().ToLowerInvariant();
             int quality = ClampInt(GetInt(args, "quality", 80), 1, 100);
             bool drawCursor = GetBool(args, "draw_cursor", true);
+            bool drawGrid = GetBool(args, "grid", false);
+            int gridStep = ClampInt(GetInt(args, "grid_step", 100), 50, 500);
+            bool clientArea = GetBool(args, "client_area", false);
             bool annotateUi = GetBool(args, "annotate_ui", false);
             int annotateMaxElements = ClampInt(GetInt(args, "annotate_max_elements", 60), 1, 150);
             string savePath = GetString(args, "save_path", null);
+            bool allowProtected = GetBool(args, "allow_protected", false);
 
             if (format != "jpeg" && format != "jpg" && format != "png")
             {
@@ -3633,7 +4170,8 @@ namespace PcControlMcp
             IntPtr printWindowHwnd;
             WindowEntry capturedWin;
             string targetErr;
-            if (!ResolveCaptureTarget(args, true, false, out captureRect, out captureTarget, out printWindowHwnd, out capturedWin, out targetErr))
+            bool targetBlocked;
+            if (!ResolveCaptureTarget(args, true, false, allowProtected, out captureRect, out captureTarget, out printWindowHwnd, out capturedWin, out targetErr, out targetBlocked))
             {
                 return ToolError(targetErr);
             }
@@ -3716,6 +4254,11 @@ namespace PcControlMcp
                         outHeight = raw.Height;
                     }
 
+                    if (drawGrid)
+                    {
+                        DrawCoordinateGridOverlay(finalBmp, gridStep);
+                    }
+
                     if (annotateUi && annotatedMatches != null && annotatedMatches.Count > 0)
                     {
                         DrawAnnotatedUiOverlay(finalBmp, captureRect, annotatedMatches);
@@ -3788,6 +4331,15 @@ namespace PcControlMcp
             if (capturedWin != null)
             {
                 meta["captured_window"] = WindowEntryToDict(capturedWin);
+                if (clientArea)
+                {
+                    meta["client_area"] = true;
+                }
+            }
+            if (drawGrid)
+            {
+                meta["grid"] = true;
+                meta["grid_step"] = gridStep;
             }
             if (savedTo != null)
             {
@@ -3812,18 +4364,33 @@ namespace PcControlMcp
                     meta["annotated_truncated"] = true;
                 }
             }
-            meta["coordinate_hint"] = annotateUi
-                ? string.Format(
+            int annotatedCount = annotatedMatches != null ? annotatedMatches.Count : 0;
+            if (annotateUi && annotatedCount > 0)
+            {
+                meta["coordinate_hint"] = string.Format(
                     CultureInfo.InvariantCulture,
                     "Use ui(action='click', ref='e1') for annotated tag 1 (e1..e{0}), OR pass physical screen pixels (x: {1}..{2}, y: {3}..{4}), OR normalized=true (0..1000).",
-                    annotatedMatches != null ? annotatedMatches.Count : 0,
+                    annotatedCount,
                     captureRect.X, captureRect.Right - 1, captureRect.Y, captureRect.Bottom - 1
-                )
-                : string.Format(
+                );
+            }
+            else if (drawGrid)
+            {
+                meta["coordinate_hint"] = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Grid lines mark 0..1000 normalized coordinates every {0} units — pass normalized=true with (x, y) directly from the grid labels, OR physical pixels (x: {1}..{2}, y: {3}..{4}).",
+                    gridStep,
+                    captureRect.X, captureRect.Right - 1, captureRect.Y, captureRect.Bottom - 1
+                );
+            }
+            else
+            {
+                meta["coordinate_hint"] = string.Format(
                     CultureInfo.InvariantCulture,
                     "Pass physical screen pixels in region (x: {0}..{1}, y: {2}..{3}), OR set normalized=true with 0..1000 coordinates relative to this captured image.",
                     captureRect.X, captureRect.Right - 1, captureRect.Y, captureRect.Bottom - 1
                 );
+            }
 
             List<object> content = new List<object>();
             content.Add(Dict(
@@ -3946,6 +4513,71 @@ namespace PcControlMcp
             return new RectangleF(x, y, r.Width, r.Height);
         }
 
+        private static void DrawCoordinateGridOverlay(Bitmap bmp, int gridStep)
+        {
+            if (bmp == null || bmp.Width < 20 || bmp.Height < 20)
+            {
+                return;
+            }
+            int step = ClampInt(gridStep, 50, 500);
+
+            using (Graphics g = Graphics.FromImage(bmp))
+            using (Pen shadowPen = new Pen(Color.FromArgb(75, 0, 0, 0), 2.0f))
+            using (Pen gridPen = new Pen(Color.FromArgb(120, 6, 182, 212), 1.0f))
+            using (Pen tickPen = new Pen(Color.FromArgb(180, 34, 211, 238), 1.2f))
+            using (SolidBrush pillBg = new SolidBrush(Color.FromArgb(195, 15, 23, 42)))
+            using (SolidBrush labelBrush = new SolidBrush(Color.FromArgb(245, 224, 242, 254)))
+            using (Font labelFont = new Font("Segoe UI", 7.5f, FontStyle.Bold, GraphicsUnit.Point))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+                for (int v = step; v < 1000; v += step)
+                {
+                    float x = (float)((v / 1000.0) * (bmp.Width - 1));
+                    g.DrawLine(shadowPen, x, 0f, x, bmp.Height - 1f);
+                    g.DrawLine(gridPen, x, 0f, x, bmp.Height - 1f);
+
+                    string lbl = v.ToString(CultureInfo.InvariantCulture);
+                    SizeF sz = g.MeasureString(lbl, labelFont);
+                    float bw = sz.Width + 4f;
+                    float bh = sz.Height + 1f;
+                    float bx = Math.Max(1f, Math.Min(bmp.Width - bw - 1f, x - bw * 0.5f));
+                    float by = 2f;
+                    g.FillRectangle(pillBg, bx, by, bw, bh);
+                    g.DrawString(lbl, labelFont, labelBrush, bx + 2f, by + 0.5f);
+                }
+
+                for (int v = step; v < 1000; v += step)
+                {
+                    float y = (float)((v / 1000.0) * (bmp.Height - 1));
+                    g.DrawLine(shadowPen, 0f, y, bmp.Width - 1f, y);
+                    g.DrawLine(gridPen, 0f, y, bmp.Width - 1f, y);
+
+                    string lbl = v.ToString(CultureInfo.InvariantCulture);
+                    SizeF sz = g.MeasureString(lbl, labelFont);
+                    float bw = sz.Width + 4f;
+                    float bh = sz.Height + 1f;
+                    float bx = 2f;
+                    float by = Math.Max(1f, Math.Min(bmp.Height - bh - 1f, y - bh * 0.5f));
+                    g.FillRectangle(pillBg, bx, by, bw, bh);
+                    g.DrawString(lbl, labelFont, labelBrush, bx + 2f, by + 0.5f);
+                }
+
+                // Subtle intersection ticks for easier reading in dense areas
+                for (int vx = step; vx < 1000; vx += step)
+                {
+                    float x = (float)((vx / 1000.0) * (bmp.Width - 1));
+                    for (int vy = step; vy < 1000; vy += step)
+                    {
+                        float y = (float)((vy / 1000.0) * (bmp.Height - 1));
+                        g.DrawLine(tickPen, x - 3f, y, x + 3f, y);
+                        g.DrawLine(tickPen, x, y - 3f, x, y + 3f);
+                    }
+                }
+            }
+        }
+
         private static void DrawCursorOverlay(Bitmap bmp, float cx, float cy)
         {
             using (Graphics g = Graphics.FromImage(bmp))
@@ -3977,14 +4609,19 @@ namespace PcControlMcp
             bool relative = GetBool(args, "relative", false);
             bool normalized = GetBool(args, "normalized", false);
             int durationMs = ClampInt(GetInt(args, "duration_ms", 0), 0, 5000);
+            bool allowProtected = GetBool(args, "allow_protected", false);
 
-            Rectangle? refRect = ResolveOptionalWindowRect(args, GetBool(args, "focus_first", false));
+            Rectangle? refRect = ResolveOptionalWindowRect(args, GetBool(args, "focus_first", false), allowProtected);
 
             if (relative)
             {
                 int dx = (int)Math.Round(x);
                 int dy = (int)Math.Round(y);
-                MoveMouseRelative(dx, dy, durationMs);
+                if (!MoveMouseRelative(dx, dy, durationMs))
+                {
+                    Native.POINT curRel = GetCursorPosition();
+                    return BuildKillSwitchAbortResult(Dict("relative", true, "delta", PointToDict(dx, dy), "cursor", PointToDict(curRel.X, curRel.Y)));
+                }
                 Native.POINT actualRel = GetCursorPosition();
                 return ToolJson(Dict("ok", true, "relative", true, "delta", PointToDict(dx, dy), "cursor", PointToDict(actualRel.X, actualRel.Y)));
             }
@@ -3993,7 +4630,12 @@ namespace PcControlMcp
             Point target = ResolveCoordinates(x, y, normalized, monitorIndex, refRect);
             if (durationMs > 0)
             {
-                MoveMouseSmooth(target.X, target.Y, durationMs, Math.Max(4, durationMs / 15));
+                string ignoredReason;
+                if (MoveMouseSmoothWithFailsafe(target.X, target.Y, durationMs, Math.Max(4, durationMs / 15), false, out ignoredReason))
+                {
+                    Native.POINT curSmooth = GetCursorPosition();
+                    return BuildKillSwitchAbortResult(Dict("target", PointToDict(target.X, target.Y), "cursor", PointToDict(curSmooth.X, curSmooth.Y)));
+                }
             }
             else
             {
@@ -4015,6 +4657,9 @@ namespace PcControlMcp
             string action = (GetString(args, "action", "click") ?? "click").Trim().ToLowerInvariant();
             int waitAfterMs = ClampInt(GetInt(args, "wait_after_ms", 0), 0, 30000);
             bool background = GetBool(args, "background", false);
+            bool restoreCursor = GetBool(args, "restore_cursor", false);
+            bool highlight = GetBool(args, "highlight", true);
+            bool allowProtected = GetBool(args, "allow_protected", false);
 
             if (x.HasValue != y.HasValue)
             {
@@ -4027,6 +4672,11 @@ namespace PcControlMcp
                 if (bgWin == null)
                 {
                     return ToolError("mouse_click with background=true requires a 'window' selector (or active_window=true) matching a visible window.");
+                }
+                string bgProtErr = CheckProtectedWindow(bgWin, allowProtected);
+                if (bgProtErr != null)
+                {
+                    return ToolError(bgProtErr);
                 }
                 Rectangle winBounds = ClampRectToVirtualScreen(bgWin.Bounds);
                 Point target;
@@ -4044,9 +4694,9 @@ namespace PcControlMcp
                 Point clientPt;
                 BackgroundClickAtScreenPoint(bgWin.Hwnd, IntPtr.Zero, target.X, target.Y, button, clicks, action, out postedHwnd, out clientPt);
 
-                if (waitAfterMs > 0)
+                if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
                 {
-                    Thread.Sleep(waitAfterMs);
+                    return BuildKillSwitchAbortResult(Dict("background", true, "button", button, "action", action));
                 }
 
                 return ToolJson(Dict(
@@ -4062,39 +4712,88 @@ namespace PcControlMcp
             }
 
             bool hasWindowSel = GetDict(args, "window") != null;
+            if (!hasWindowSel)
+            {
+                string fgProtErr = CheckProtectedForeground(allowProtected);
+                if (fgProtErr != null)
+                {
+                    return ToolError(fgProtErr);
+                }
+            }
             bool focusFirst = GetBool(args, "focus_first", hasWindowSel);
-            Rectangle? refRect = ResolveOptionalWindowRect(args, focusFirst);
+            Rectangle? refRect = ResolveOptionalWindowRect(args, focusFirst, allowProtected);
 
+            bool cursorRestored = false;
             if (x.HasValue && y.HasValue)
             {
                 Point target = ResolveCoordinates(x.Value, y.Value, normalized, monitorIndex, refRect);
-                ClickAtPoint(target.X, target.Y, button, clicks, action);
+                string ptProtErr = CheckProtectedAtPoint(target.X, target.Y, allowProtected);
+                if (ptProtErr != null)
+                {
+                    return ToolError(ptProtErr);
+                }
+                Native.POINT origCursor = GetCursorPosition();
+                ClickAtPoint(target.X, target.Y, button, clicks, action, highlight);
+                if (restoreCursor)
+                {
+                    bool sleptRestore = KillSwitch.SleepInterruptible(25);
+                    MoveMouseTo(origCursor.X, origCursor.Y);
+                    cursorRestored = true;
+                    if (!sleptRestore)
+                    {
+                        return BuildKillSwitchAbortResult(Dict("button", button, "action", action, "cursor_restored", true));
+                    }
+                }
             }
             else
             {
+                Native.POINT curBefore = GetCursorPosition();
+                string ptProtErr = CheckProtectedAtPoint(curBefore.X, curBefore.Y, allowProtected);
+                if (ptProtErr != null)
+                {
+                    return ToolError(ptProtErr);
+                }
                 PerformMouseButtonAction(button, clicks, action);
+                if (highlight && ClickHighlight.IsEnabledByEnv())
+                {
+                    ClickHighlight.FlashAt(curBefore.X, curBefore.Y, button);
+                }
             }
 
-            if (waitAfterMs > 0)
+            if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
             {
-                Thread.Sleep(waitAfterMs);
+                return BuildKillSwitchAbortResult(Dict("button", button, "action", action));
             }
 
             Native.POINT actual = GetCursorPosition();
-            return ToolJson(Dict(
+            Dictionary<string, object> clickResult = Dict(
                 "ok", true,
                 "button", button,
                 "action", action,
                 "clicks", action == "click" ? clicks : 1,
                 "cursor", PointToDict(actual.X, actual.Y)
-            ));
+            );
+            if (cursorRestored)
+            {
+                clickResult["cursor_restored"] = true;
+            }
+            return ToolJson(clickResult);
         }
 
         private static void ClickAtPoint(int x, int y, string button, int clicks, string action)
         {
+            ClickAtPoint(x, y, button, clicks, action, false);
+        }
+
+        private static void ClickAtPoint(int x, int y, string button, int clicks, string action, bool highlight)
+        {
             MoveMouseTo(x, y);
             Thread.Sleep(15);
             PerformMouseButtonAction(button, clicks, action);
+            if (highlight && ClickHighlight.IsEnabledByEnv())
+            {
+                ClickHighlight.FlashAt(x, y, button);
+            }
         }
 
         private static void PerformMouseButtonAction(string button, int clicks, string action)
@@ -4142,12 +4841,20 @@ namespace PcControlMcp
             int durationMs = ClampInt(GetInt(args, "duration_ms", 250), 20, 10000);
             int steps = ClampInt(GetInt(args, "steps", 12), 2, 120);
             bool failsafe = GetBool(args, "failsafe", true);
+            bool allowProtected = GetBool(args, "allow_protected", false);
+
+            if (KillSwitch.IsAborted())
+            {
+                Native.POINT curKs = GetCursorPosition();
+                return BuildKillSwitchAbortResult(Dict("button", button, "cursor", PointToDict(curKs.X, curKs.Y)));
+            }
 
             if (failsafe)
             {
                 string preAbortReason;
                 if (CheckUserFailsafe(false, out preAbortReason))
                 {
+                    KillSwitch.ReleaseAllHeldInputs();
                     Native.POINT curPre = GetCursorPosition();
                     Dictionary<string, object> abortPayload = Dict(
                         "ok", false,
@@ -4160,31 +4867,72 @@ namespace PcControlMcp
                 }
             }
 
-            Rectangle? refRect = ResolveOptionalWindowRect(args, GetBool(args, "focus_first", GetDict(args, "window") != null));
+            bool hasWindowSel = GetDict(args, "window") != null;
+            if (!hasWindowSel)
+            {
+                string fgProtErr = CheckProtectedForeground(allowProtected);
+                if (fgProtErr != null)
+                {
+                    return ToolError(fgProtErr);
+                }
+            }
+
+            Rectangle? refRect = ResolveOptionalWindowRect(args, GetBool(args, "focus_first", hasWindowSel), allowProtected);
             Point start = ResolveCoordinates(sx, sy, normalized, monitorIndex, refRect);
             Point end = ResolveCoordinates(ex, ey, normalized, monitorIndex, refRect);
+
+            string startProtErr = CheckProtectedAtPoint(start.X, start.Y, allowProtected);
+            if (startProtErr != null)
+            {
+                return ToolError(startProtErr);
+            }
+            string endProtErr = CheckProtectedAtPoint(end.X, end.Y, allowProtected);
+            if (endProtErr != null)
+            {
+                return ToolError(endProtErr);
+            }
 
             uint downFlag;
             uint upFlag;
             GetMouseButtonFlags(button, out downFlag, out upFlag);
 
             MoveMouseTo(start.X, start.Y);
-            Thread.Sleep(30);
+            if (!KillSwitch.SleepInterruptible(30))
+            {
+                Native.POINT curPreDown = GetCursorPosition();
+                return BuildKillSwitchAbortResult(Dict("button", button, "start", PointToDict(start.X, start.Y), "end", PointToDict(end.X, end.Y), "cursor", PointToDict(curPreDown.X, curPreDown.Y)));
+            }
             SendMouseFlag(downFlag, 0);
-            Thread.Sleep(30);
             bool aborted = false;
             string abortReason = null;
             try
             {
-                aborted = MoveMouseSmoothWithFailsafe(end.X, end.Y, durationMs, steps, failsafe, out abortReason);
-                if (!aborted)
+                if (!KillSwitch.SleepInterruptible(30))
                 {
-                    Thread.Sleep(25);
+                    aborted = true;
+                    abortReason = !string.IsNullOrEmpty(KillSwitch.AbortReason)
+                        ? KillSwitch.AbortReason
+                        : ("Aborted by user kill-switch (" + KillSwitch.HotkeyLabel + ").");
+                }
+                else
+                {
+                    aborted = MoveMouseSmoothWithFailsafe(end.X, end.Y, durationMs, steps, failsafe, out abortReason);
+                    if (!aborted && !KillSwitch.SleepInterruptible(25))
+                    {
+                        aborted = true;
+                        abortReason = !string.IsNullOrEmpty(KillSwitch.AbortReason)
+                            ? KillSwitch.AbortReason
+                            : ("Aborted by user kill-switch (" + KillSwitch.HotkeyLabel + ").");
+                    }
                 }
             }
             finally
             {
                 SendMouseFlag(upFlag, 0);
+                if (aborted || KillSwitch.IsAborted())
+                {
+                    KillSwitch.ReleaseAllHeldInputs();
+                }
             }
 
             Native.POINT actual = GetCursorPosition();
@@ -4219,19 +4967,43 @@ namespace PcControlMcp
             double? y = GetNullableDouble(args, "y");
             bool normalized = GetBool(args, "normalized", false);
             int? monitorIndex = GetNullableInt(args, "monitor");
+            bool allowProtected = GetBool(args, "allow_protected", false);
 
             if (deltaY == 0 && deltaX == 0)
             {
                 return ToolError("Specify a non-zero 'delta_y' and/or 'delta_x'.");
             }
 
-            Rectangle? refRect = ResolveOptionalWindowRect(args, GetBool(args, "focus_first", false));
+            if (GetDict(args, "window") == null)
+            {
+                string fgProtErr = CheckProtectedForeground(allowProtected);
+                if (fgProtErr != null)
+                {
+                    return ToolError(fgProtErr);
+                }
+            }
+
+            Rectangle? refRect = ResolveOptionalWindowRect(args, GetBool(args, "focus_first", false), allowProtected);
 
             if (x.HasValue && y.HasValue)
             {
                 Point target = ResolveCoordinates(x.Value, y.Value, normalized, monitorIndex, refRect);
+                string ptProtErr = CheckProtectedAtPoint(target.X, target.Y, allowProtected);
+                if (ptProtErr != null)
+                {
+                    return ToolError(ptProtErr);
+                }
                 MoveMouseTo(target.X, target.Y);
                 Thread.Sleep(15);
+            }
+            else
+            {
+                Native.POINT curScroll = GetCursorPosition();
+                string ptProtErr = CheckProtectedAtPoint(curScroll.X, curScroll.Y, allowProtected);
+                if (ptProtErr != null)
+                {
+                    return ToolError(ptProtErr);
+                }
             }
 
             if (deltaY != 0)
@@ -4262,11 +5034,37 @@ namespace PcControlMcp
                 return ToolError("Missing required parameter 'text'.");
             }
             int intervalMs = ClampInt(GetInt(args, "interval_ms", 5), 0, 500);
-            bool paste = GetBool(args, "paste", false);
+            bool pasteFlag = GetBool(args, "paste", false);
+            bool scancodeFlag = GetBool(args, "scancode", false);
+            string explicitMode = GetString(args, "mode", null);
+            string typingMode;
+            if (!string.IsNullOrWhiteSpace(explicitMode))
+            {
+                typingMode = explicitMode.Trim().ToLowerInvariant();
+                if (typingMode != "unicode" && typingMode != "scancode" && typingMode != "paste")
+                {
+                    return ToolError("Invalid type_text mode '" + explicitMode + "'. Use 'unicode', 'scancode', or 'paste'.");
+                }
+            }
+            else if (pasteFlag)
+            {
+                typingMode = "paste";
+            }
+            else if (scancodeFlag)
+            {
+                typingMode = "scancode";
+            }
+            else
+            {
+                typingMode = "unicode";
+            }
+
+            int? rawRestoreDelay = GetNullableInt(args, "paste_restore_delay_ms");
             bool clearFirst = GetBool(args, "clear_first", false);
             bool pressEnter = GetBool(args, "press_enter", false);
             bool background = GetBool(args, "background", false);
             int waitAfterMs = ClampInt(GetInt(args, "wait_after_ms", 0), 0, 30000);
+            bool allowProtected = GetBool(args, "allow_protected", false);
 
             if (background)
             {
@@ -4275,15 +5073,24 @@ namespace PcControlMcp
                 {
                     return ToolError("type_text with background=true requires a 'window' selector (or active_window=true) matching a visible window.");
                 }
-                IntPtr targetHwnd = FindTextTargetHandle(bgWin.Hwnd);
-                BackgroundTypeTextToHandle(targetHwnd, text, clearFirst, pressEnter, intervalMs);
-                if (waitAfterMs > 0)
+                string bgProtErr = CheckProtectedWindow(bgWin, allowProtected);
+                if (bgProtErr != null)
                 {
-                    Thread.Sleep(waitAfterMs);
+                    return ToolError(bgProtErr);
+                }
+                IntPtr targetHwnd = FindTextTargetHandle(bgWin.Hwnd);
+                if (!BackgroundTypeTextToHandle(targetHwnd, text, clearFirst, pressEnter, intervalMs))
+                {
+                    return BuildKillSwitchAbortResult(Dict("background", true, "hwnd", targetHwnd.ToInt64()));
+                }
+                if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
+                {
+                    return BuildKillSwitchAbortResult(Dict("background", true, "hwnd", targetHwnd.ToInt64()));
                 }
                 return ToolJson(Dict(
                     "ok", true,
                     "background", true,
+                    "mode", "background_wm_char",
                     "hwnd", targetHwnd.ToInt64(),
                     "length", text.Length,
                     "cleared_first", clearFirst,
@@ -4291,47 +5098,221 @@ namespace PcControlMcp
                 ));
             }
 
-            FocusOptionalWindow(args);
+            if (GetDict(args, "window") == null)
+            {
+                string fgProtErr = CheckProtectedForeground(allowProtected);
+                if (fgProtErr != null)
+                {
+                    return ToolError(fgProtErr);
+                }
+            }
+
+            FocusOptionalWindow(args, allowProtected);
+
+            // Detect foreground process for auto RDP paste-restore delay
+            string fgProcess = "";
+            IntPtr fgHwnd = Native.GetForegroundWindow();
+            if (fgHwnd != IntPtr.Zero)
+            {
+                WindowEntry fgWin = GetWindowEntry(fgHwnd);
+                if (fgWin != null)
+                {
+                    fgProcess = fgWin.ProcessName ?? "";
+                }
+            }
+
+            int effectiveRestoreDelayMs = 60;
+            if (rawRestoreDelay.HasValue && rawRestoreDelay.Value >= 0)
+            {
+                effectiveRestoreDelayMs = ClampInt(rawRestoreDelay.Value, 0, 5000);
+            }
+            else if (IsRemoteCanvasProcess(fgProcess))
+            {
+                effectiveRestoreDelayMs = 300;
+            }
+
+            bool useScancodeMode = (typingMode == "scancode");
+            bool usePasteMode = (typingMode == "paste");
 
             if (clearFirst)
             {
-                SendKeyCombo(new ushort[] { 0xA2, 0x41 }, 20, false);
-                Thread.Sleep(25);
-                SendVirtualKeyTap(0x08, 20, false);
-                Thread.Sleep(25);
+                SendKeyCombo(new ushort[] { 0xA2, 0x41 }, 20, useScancodeMode);
+                if (!KillSwitch.SleepInterruptible(25))
+                {
+                    return BuildKillSwitchAbortResult(null);
+                }
+                SendVirtualKeyTap(0x08, 20, useScancodeMode);
+                if (!KillSwitch.SleepInterruptible(25))
+                {
+                    return BuildKillSwitchAbortResult(null);
+                }
             }
 
-            TypeTextInternal(text, intervalMs, paste, pressEnter);
-
-            if (waitAfterMs > 0)
+            int scancodeChars;
+            int unicodeFallbackChars;
+            if (!TypeTextInternal(text, intervalMs, typingMode, pressEnter, effectiveRestoreDelayMs, out scancodeChars, out unicodeFallbackChars))
             {
-                Thread.Sleep(waitAfterMs);
+                return BuildKillSwitchAbortResult(null);
             }
 
-            return ToolJson(Dict("ok", true, "length", text.Length, "pasted", paste, "cleared_first", clearFirst, "pressed_enter", pressEnter));
+            if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
+            {
+                return BuildKillSwitchAbortResult(null);
+            }
+
+            Dictionary<string, object> resp = Dict(
+                "ok", true,
+                "mode", typingMode,
+                "length", text.Length,
+                "pasted", usePasteMode,
+                "cleared_first", clearFirst,
+                "pressed_enter", pressEnter
+            );
+            if (useScancodeMode)
+            {
+                resp["scancode_chars"] = scancodeChars;
+                if (unicodeFallbackChars > 0)
+                {
+                    resp["unicode_fallback_chars"] = unicodeFallbackChars;
+                }
+            }
+            else if (usePasteMode)
+            {
+                resp["paste_restore_delay_ms"] = effectiveRestoreDelayMs;
+                resp["clipboard_restored"] = (effectiveRestoreDelayMs > 0);
+            }
+            return ToolJson(resp);
         }
 
-        private static void TypeTextInternal(string text, int intervalMs, bool paste, bool pressEnter)
+        private static bool TypeTextInternal(string text, int intervalMs, bool paste, bool pressEnter)
         {
-            if (paste && text.Length > 0)
+            int sc;
+            int fb;
+            return TypeTextInternal(text, intervalMs, paste ? "paste" : "unicode", pressEnter, 60, out sc, out fb);
+        }
+
+        private static IntPtr GetActiveKeyboardLayout()
+        {
+            try
+            {
+                IntPtr fg = Native.GetForegroundWindow();
+                if (fg != IntPtr.Zero)
+                {
+                    uint dummyPid;
+                    uint fgThread = Native.GetWindowThreadProcessId(fg, out dummyPid);
+                    if (fgThread != 0)
+                    {
+                        IntPtr hkl = Native.GetKeyboardLayout(fgThread);
+                        if (hkl != IntPtr.Zero)
+                        {
+                            return hkl;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return Native.GetKeyboardLayout(0);
+        }
+
+        private static bool TrySendScancodeChar(char ch, IntPtr hkl)
+        {
+            short vkShift = Native.VkKeyScanEx(ch, hkl);
+            if (vkShift == -1)
+            {
+                return false;
+            }
+            ushort vk = (ushort)(vkShift & 0xFF);
+            int shiftState = (vkShift >> 8) & 0xFF;
+            // Reject unsupported modifier bits (only Shift=1, Ctrl=2, Alt=4 are standard)
+            if (vk == 0 || (shiftState & ~0x07) != 0)
+            {
+                return false;
+            }
+
+            uint rawScan = Native.MapVirtualKey(vk, Native.MAPVK_VK_TO_VSC_EX);
+            if (rawScan == 0)
+            {
+                rawScan = Native.MapVirtualKey(vk, Native.MAPVK_VK_TO_VSC);
+            }
+            if ((rawScan & 0xFF) == 0)
+            {
+                return false;
+            }
+
+            List<ushort> mods = new List<ushort>(3);
+            if ((shiftState & 1) != 0) mods.Add(0xA0); // LShift
+            if ((shiftState & 2) != 0) mods.Add(0xA2); // LCtrl
+            if ((shiftState & 4) != 0) mods.Add(0xA4); // LAlt
+
+            int pressed = 0;
+            try
+            {
+                for (int i = 0; i < mods.Count; i++)
+                {
+                    SendVirtualKey(mods[i], false, true);
+                    pressed = i + 1;
+                    Thread.Sleep(6);
+                }
+                SendVirtualKeyTap(vk, 12, true);
+            }
+            finally
+            {
+                for (int i = pressed - 1; i >= 0; i--)
+                {
+                    SendVirtualKey(mods[i], true, true);
+                    Thread.Sleep(4);
+                }
+            }
+            return true;
+        }
+
+        private static bool TypeTextInternal(
+            string text,
+            int intervalMs,
+            string mode,
+            bool pressEnter,
+            int pasteRestoreDelayMs,
+            out int scancodeChars,
+            out int unicodeFallbackChars)
+        {
+            scancodeChars = 0;
+            unicodeFallbackChars = 0;
+            if (KillSwitch.IsAborted())
+            {
+                return false;
+            }
+            bool usePaste = string.Equals(mode, "paste", StringComparison.OrdinalIgnoreCase);
+            bool useScancode = string.Equals(mode, "scancode", StringComparison.OrdinalIgnoreCase);
+
+            if (usePaste && text.Length > 0)
             {
                 string prevClip = null;
                 bool hadText = false;
+                bool shouldRestore = (pasteRestoreDelayMs > 0);
                 try
                 {
-                    if (Clipboard.ContainsText())
+                    if (shouldRestore && Clipboard.ContainsText())
                     {
                         prevClip = Clipboard.GetText();
                         hadText = true;
                     }
                     ClipboardSetTextWithRetry(text);
-                    Thread.Sleep(20);
+                    if (!KillSwitch.SleepInterruptible(20)) return false;
                     SendKeyCombo(new ushort[] { 0xA2, 0x56 }, 25, false);
-                    Thread.Sleep(60);
+                    if (shouldRestore)
+                    {
+                        if (!KillSwitch.SleepInterruptible(pasteRestoreDelayMs)) return false;
+                    }
+                    else
+                    {
+                        if (!KillSwitch.SleepInterruptible(40)) return false;
+                    }
                 }
                 finally
                 {
-                    if (hadText && prevClip != null)
+                    if (shouldRestore && hadText && prevClip != null)
                     {
                         ClipboardSetTextWithRetry(prevClip);
                     }
@@ -4339,8 +5320,13 @@ namespace PcControlMcp
             }
             else
             {
+                IntPtr hkl = useScancode ? GetActiveKeyboardLayout() : IntPtr.Zero;
                 for (int i = 0; i < text.Length; i++)
                 {
+                    if (KillSwitch.IsAborted())
+                    {
+                        return false;
+                    }
                     char ch = text[i];
                     if (ch == '\r')
                     {
@@ -4348,39 +5334,59 @@ namespace PcControlMcp
                         {
                             i++;
                         }
-                        SendVirtualKeyTap(0x0D, 15, false);
+                        SendVirtualKeyTap(0x0D, 15, useScancode);
+                        if (useScancode) scancodeChars++;
                     }
                     else if (ch == '\n')
                     {
-                        SendVirtualKeyTap(0x0D, 15, false);
+                        SendVirtualKeyTap(0x0D, 15, useScancode);
+                        if (useScancode) scancodeChars++;
                     }
                     else if (ch == '\t')
                     {
-                        SendVirtualKeyTap(0x09, 15, false);
+                        SendVirtualKeyTap(0x09, 15, useScancode);
+                        if (useScancode) scancodeChars++;
                     }
                     else if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
                     {
                         char low = text[i + 1];
                         i++;
                         SendUnicodeSurrogatePair(ch, low);
+                        if (useScancode) unicodeFallbackChars++;
+                    }
+                    else if (useScancode)
+                    {
+                        if (TrySendScancodeChar(ch, hkl))
+                        {
+                            scancodeChars++;
+                        }
+                        else
+                        {
+                            SendUnicodeChar(ch);
+                            unicodeFallbackChars++;
+                        }
                     }
                     else
                     {
                         SendUnicodeChar(ch);
                     }
 
-                    if (intervalMs > 0)
+                    if (intervalMs > 0 && !KillSwitch.SleepInterruptible(intervalMs))
                     {
-                        Thread.Sleep(intervalMs);
+                        return false;
                     }
                 }
             }
 
             if (pressEnter)
             {
-                Thread.Sleep(20);
-                SendVirtualKeyTap(0x0D, 25, false);
+                if (!KillSwitch.SleepInterruptible(20))
+                {
+                    return false;
+                }
+                SendVirtualKeyTap(0x0D, 25, useScancode);
             }
+            return !KillSwitch.IsAborted();
         }
 
         private static Dictionary<string, object> ExecuteKeyPress(Dictionary<string, object> args)
@@ -4397,6 +5403,7 @@ namespace PcControlMcp
             bool useScancode = GetBool(args, "scancode", false);
             bool background = GetBool(args, "background", false);
             int waitAfterMs = ClampInt(GetInt(args, "wait_after_ms", 0), 0, 30000);
+            bool allowProtected = GetBool(args, "allow_protected", false);
 
             ushort vk;
             if (!TryResolveVirtualKey(keyName, out vk))
@@ -4410,6 +5417,11 @@ namespace PcControlMcp
                 if (bgWin == null)
                 {
                     return ToolError("key_press with background=true requires a 'window' selector (or active_window=true) matching a visible window.");
+                }
+                string bgProtErr = CheckProtectedWindow(bgWin, allowProtected);
+                if (bgProtErr != null)
+                {
+                    return ToolError(bgProtErr);
                 }
                 IntPtr targetHwnd = FindTextTargetHandle(bgWin.Hwnd);
 
@@ -4425,10 +5437,14 @@ namespace PcControlMcp
                 {
                     for (int i = 0; i < repeat; i++)
                     {
-                        PostBackgroundKeyTap(targetHwnd, vk, holdMs);
-                        if (i < repeat - 1 && intervalMs > 0)
+                        if (KillSwitch.IsAborted())
                         {
-                            Thread.Sleep(intervalMs);
+                            return BuildKillSwitchAbortResult(Dict("background", true, "key", keyName, "action", action));
+                        }
+                        PostBackgroundKeyTap(targetHwnd, vk, holdMs);
+                        if (i < repeat - 1 && intervalMs > 0 && !KillSwitch.SleepInterruptible(intervalMs))
+                        {
+                            return BuildKillSwitchAbortResult(Dict("background", true, "key", keyName, "action", action));
                         }
                     }
                 }
@@ -4437,15 +5453,24 @@ namespace PcControlMcp
                     return ToolError("Invalid action '" + action + "'. Use 'press', 'down', or 'up'.");
                 }
 
-                if (waitAfterMs > 0)
+                if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
                 {
-                    Thread.Sleep(waitAfterMs);
+                    return BuildKillSwitchAbortResult(Dict("background", true, "key", keyName, "action", action));
                 }
 
                 return ToolJson(Dict("ok", true, "background", true, "hwnd", targetHwnd.ToInt64(), "key", keyName, "action", action, "repeat", action == "press" ? repeat : 1));
             }
 
-            FocusOptionalWindow(args);
+            if (GetDict(args, "window") == null)
+            {
+                string fgProtErr = CheckProtectedForeground(allowProtected);
+                if (fgProtErr != null)
+                {
+                    return ToolError(fgProtErr);
+                }
+            }
+
+            FocusOptionalWindow(args, allowProtected);
 
             if (action == "down")
             {
@@ -4459,10 +5484,14 @@ namespace PcControlMcp
             {
                 for (int i = 0; i < repeat; i++)
                 {
-                    SendVirtualKeyTap(vk, holdMs, useScancode);
-                    if (i < repeat - 1 && intervalMs > 0)
+                    if (KillSwitch.IsAborted())
                     {
-                        Thread.Sleep(intervalMs);
+                        return BuildKillSwitchAbortResult(Dict("key", keyName, "action", action));
+                    }
+                    SendVirtualKeyTap(vk, holdMs, useScancode);
+                    if (i < repeat - 1 && intervalMs > 0 && !KillSwitch.SleepInterruptible(intervalMs))
+                    {
+                        return BuildKillSwitchAbortResult(Dict("key", keyName, "action", action));
                     }
                 }
             }
@@ -4471,9 +5500,9 @@ namespace PcControlMcp
                 return ToolError("Invalid action '" + action + "'. Use 'press', 'down', or 'up'.");
             }
 
-            if (waitAfterMs > 0)
+            if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
             {
-                Thread.Sleep(waitAfterMs);
+                return BuildKillSwitchAbortResult(Dict("key", keyName, "action", action));
             }
 
             return ToolJson(Dict("ok", true, "key", keyName, "action", action, "repeat", action == "press" ? repeat : 1, "scancode", useScancode));
@@ -4512,6 +5541,7 @@ namespace PcControlMcp
             int holdMs = ClampInt(GetInt(args, "hold_ms", 30), 0, 2000);
             bool useScancode = GetBool(args, "scancode", false);
             int waitAfterMs = ClampInt(GetInt(args, "wait_after_ms", 0), 0, 30000);
+            bool allowProtected = GetBool(args, "allow_protected", false);
 
             ushort[] vks = new ushort[keys.Count];
             for (int i = 0; i < keys.Count; i++)
@@ -4524,12 +5554,21 @@ namespace PcControlMcp
                 vks[i] = vk;
             }
 
-            FocusOptionalWindow(args);
+            if (GetDict(args, "window") == null)
+            {
+                string fgProtErr = CheckProtectedForeground(allowProtected);
+                if (fgProtErr != null)
+                {
+                    return ToolError(fgProtErr);
+                }
+            }
+
+            FocusOptionalWindow(args, allowProtected);
             SendKeyCombo(vks, holdMs, useScancode);
 
-            if (waitAfterMs > 0)
+            if (waitAfterMs > 0 && !KillSwitch.SleepInterruptible(waitAfterMs))
             {
-                Thread.Sleep(waitAfterMs);
+                return BuildKillSwitchAbortResult(Dict("keys", keys));
             }
 
             return ToolJson(Dict("ok", true, "keys", keys));
@@ -4538,9 +5577,14 @@ namespace PcControlMcp
         private static Dictionary<string, object> ExecuteWait(Dictionary<string, object> args)
         {
             int ms = ClampInt(GetRequiredInt(args, "ms"), 0, 60000);
-            if (ms > 0)
+            Stopwatch sw = Stopwatch.StartNew();
+            if (KillSwitch.IsAborted())
             {
-                Thread.Sleep(ms);
+                return BuildKillSwitchAbortResult(Dict("waited_ms", 0));
+            }
+            if (ms > 0 && !KillSwitch.SleepInterruptible(ms))
+            {
+                return BuildKillSwitchAbortResult(Dict("waited_ms", (int)sw.ElapsedMilliseconds));
             }
             return ToolJson(Dict("ok", true, "waited_ms", ms));
         }
@@ -4790,19 +5834,27 @@ namespace PcControlMcp
             }
         }
 
-        private static void BackgroundTypeTextToHandle(IntPtr hwnd, string text, bool clearFirst, bool pressEnter, int intervalMs)
+        private static bool BackgroundTypeTextToHandle(IntPtr hwnd, string text, bool clearFirst, bool pressEnter, int intervalMs)
         {
+            if (KillSwitch.IsAborted())
+            {
+                return false;
+            }
             if (clearFirst)
             {
                 Native.PostMessage(hwnd, Native.EM_SETSEL, IntPtr.Zero, new IntPtr(-1));
-                Thread.Sleep(15);
+                if (!KillSwitch.SleepInterruptible(15)) return false;
                 Native.PostMessage(hwnd, Native.WM_CLEAR, IntPtr.Zero, IntPtr.Zero);
                 PostBackgroundKeyTap(hwnd, 0x08, 15);
-                Thread.Sleep(15);
+                if (!KillSwitch.SleepInterruptible(15)) return false;
             }
 
             for (int i = 0; i < text.Length; i++)
             {
+                if (KillSwitch.IsAborted())
+                {
+                    return false;
+                }
                 char ch = text[i];
                 if (ch == '\r')
                 {
@@ -4821,17 +5873,18 @@ namespace PcControlMcp
                 {
                     Native.PostMessage(hwnd, Native.WM_CHAR, new IntPtr((int)ch), MakeKeyLParam(0, false, false));
                 }
-                if (intervalMs > 0)
+                if (intervalMs > 0 && !KillSwitch.SleepInterruptible(intervalMs))
                 {
-                    Thread.Sleep(intervalMs);
+                    return false;
                 }
             }
 
             if (pressEnter)
             {
-                Thread.Sleep(15);
+                if (!KillSwitch.SleepInterruptible(15)) return false;
                 PostBackgroundKeyTap(hwnd, 0x0D, 20);
             }
+            return !KillSwitch.IsAborted();
         }
 
         private static void PostBackgroundKeyTap(IntPtr hwnd, ushort vk, int holdMs)
@@ -4867,9 +5920,69 @@ namespace PcControlMcp
             return new IntPtr((long)lp);
         }
 
+        // ==================== Safety & Protected-App Helpers ====================
+
+        private static Dictionary<string, object> BuildKillSwitchAbortResult(Dictionary<string, object> extra)
+        {
+            KillSwitch.ReleaseAllHeldInputs();
+            string reason = KillSwitch.AbortReason;
+            if (string.IsNullOrEmpty(reason))
+            {
+                reason = "Aborted by user kill-switch (" + KillSwitch.HotkeyLabel + ").";
+            }
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            if (extra != null)
+            {
+                foreach (KeyValuePair<string, object> kv in extra)
+                {
+                    payload[kv.Key] = kv.Value;
+                }
+            }
+            payload["ok"] = false;
+            payload["aborted_by_user"] = true;
+            payload["abort_reason"] = reason;
+            return Dict("content", new List<object> { Dict("type", "text", "text", Json.Serialize(payload)) }, "isError", true);
+        }
+
+        private static string CheckProtectedWindow(WindowEntry win, bool allowProtected)
+        {
+            if (allowProtected || win == null) return null;
+            return ProtectedApps.CheckAllowed(win.ProcessName, win.Title, allowProtected);
+        }
+
+        private static string CheckProtectedHwnd(IntPtr hwnd, bool allowProtected)
+        {
+            if (allowProtected || hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return null;
+            IntPtr root = Native.GetAncestor(hwnd, Native.GA_ROOT);
+            if (root != IntPtr.Zero && Native.IsWindow(root))
+            {
+                hwnd = root;
+            }
+            WindowEntry w = GetWindowEntry(hwnd);
+            if (w == null) return null;
+            return ProtectedApps.CheckAllowed(w.ProcessName, w.Title, allowProtected);
+        }
+
+        private static string CheckProtectedForeground(bool allowProtected)
+        {
+            if (allowProtected) return null;
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return null;
+            return CheckProtectedHwnd(fg, allowProtected);
+        }
+
+        private static string CheckProtectedAtPoint(int screenX, int screenY, bool allowProtected)
+        {
+            if (allowProtected) return null;
+            Native.POINT pt = new Native.POINT { X = screenX, Y = screenY };
+            IntPtr h = Native.WindowFromPoint(pt);
+            if (h == IntPtr.Zero) return null;
+            return CheckProtectedHwnd(h, allowProtected);
+        }
+
         // ==================== Coordinate & Input Helpers ====================
 
-        private static void FocusOptionalWindow(Dictionary<string, object> args)
+        private static void FocusOptionalWindow(Dictionary<string, object> args, bool allowProtected)
         {
             Dictionary<string, object> winSel = GetDict(args, "window");
             if (winSel == null) return;
@@ -4878,12 +5991,18 @@ namespace PcControlMcp
             {
                 throw new InvalidOperationException("No visible window matched 'window' selector.");
             }
+            string protErr = CheckProtectedWindow(w, allowProtected);
+            if (protErr != null)
+            {
+                throw new InvalidOperationException(protErr);
+            }
             FocusWindowHandle(w.Hwnd);
             Thread.Sleep(40);
         }
 
-        private static Rectangle? ResolveOptionalWindowRect(Dictionary<string, object> args, bool focusFirst)
+        private static Rectangle? ResolveOptionalWindowRect(Dictionary<string, object> args, bool focusFirst, bool allowProtected)
         {
+            bool clientArea = GetBool(args, "client_area", false);
             Dictionary<string, object> winSel = GetDict(args, "window");
             if (winSel != null)
             {
@@ -4892,13 +6011,18 @@ namespace PcControlMcp
                 {
                     throw new InvalidOperationException("No visible window matched 'window' selector.");
                 }
+                string protErr = CheckProtectedWindow(w, allowProtected);
+                if (protErr != null)
+                {
+                    throw new InvalidOperationException(protErr);
+                }
                 if (focusFirst)
                 {
                     FocusWindowHandle(w.Hwnd);
                     Thread.Sleep(40);
                     w = GetWindowEntry(w.Hwnd) ?? w;
                 }
-                Rectangle r = ClampRectToVirtualScreen(w.Bounds);
+                Rectangle r = GetWindowTargetRect(w, clientArea);
                 if (r.Width > 0 && r.Height > 0) return r;
             }
             else if (GetBool(args, "active_window", false))
@@ -4907,7 +6031,12 @@ namespace PcControlMcp
                 WindowEntry w = fg != IntPtr.Zero ? GetWindowEntry(fg) : null;
                 if (w != null)
                 {
-                    Rectangle r = ClampRectToVirtualScreen(w.Bounds);
+                    string protErr = CheckProtectedWindow(w, allowProtected);
+                    if (protErr != null)
+                    {
+                        throw new InvalidOperationException(protErr);
+                    }
+                    Rectangle r = GetWindowTargetRect(w, clientArea);
                     if (r.Width > 0 && r.Height > 0) return r;
                 }
             }
@@ -4976,7 +6105,7 @@ namespace PcControlMcp
             _programmaticMoveSeq++;
         }
 
-        private static void MoveMouseRelative(int dx, int dy, int durationMs)
+        private static bool MoveMouseRelative(int dx, int dy, int durationMs)
         {
             int steps = durationMs > 0 ? Math.Max(2, durationMs / 12) : 1;
             int sleepMs = steps > 1 ? Math.Max(1, durationMs / steps) : 0;
@@ -4985,6 +6114,10 @@ namespace PcControlMcp
 
             for (int i = 1; i <= steps; i++)
             {
+                if (KillSwitch.IsAborted())
+                {
+                    return false;
+                }
                 int targetX = (int)Math.Round(dx * ((double)i / steps));
                 int targetY = (int)Math.Round(dy * ((double)i / steps));
                 int stepDx = targetX - sentX;
@@ -5009,17 +6142,12 @@ namespace PcControlMcp
                     _lastProgrammaticCursor = new Point(actualRel.X, actualRel.Y);
                     _programmaticMoveSeq++;
                 }
-                if (i < steps && sleepMs > 0)
+                if (i < steps && sleepMs > 0 && !KillSwitch.SleepInterruptible(sleepMs))
                 {
-                    Thread.Sleep(sleepMs);
+                    return false;
                 }
             }
-        }
-
-        private static void MoveMouseSmooth(int endX, int endY, int durationMs, int steps)
-        {
-            string ignoredReason;
-            MoveMouseSmoothWithFailsafe(endX, endY, durationMs, steps, false, out ignoredReason);
+            return !KillSwitch.IsAborted();
         }
 
         private static bool MoveMouseSmoothWithFailsafe(int endX, int endY, int durationMs, int steps, bool failsafe, out string abortReason)
@@ -5031,6 +6159,13 @@ namespace PcControlMcp
 
             for (int i = 1; i <= actualSteps; i++)
             {
+                if (KillSwitch.IsAborted())
+                {
+                    abortReason = !string.IsNullOrEmpty(KillSwitch.AbortReason)
+                        ? KillSwitch.AbortReason
+                        : ("Aborted by user kill-switch (" + KillSwitch.HotkeyLabel + ").");
+                    return true;
+                }
                 if (failsafe && CheckUserFailsafe(true, out abortReason))
                 {
                     return true;
@@ -5041,7 +6176,13 @@ namespace PcControlMcp
                 MoveMouseTo(ix, iy);
                 if (i < actualSteps)
                 {
-                    Thread.Sleep(sleepPerStep);
+                    if (!KillSwitch.SleepInterruptible(sleepPerStep))
+                    {
+                        abortReason = !string.IsNullOrEmpty(KillSwitch.AbortReason)
+                            ? KillSwitch.AbortReason
+                            : ("Aborted by user kill-switch (" + KillSwitch.HotkeyLabel + ").");
+                        return true;
+                    }
                 }
             }
             return false;
@@ -6134,6 +7275,7 @@ namespace PcControlMcp
         public const int MK_MBUTTON = 0x0010;
         public const uint CWP_SKIPINVISIBLE = 0x0001;
         public const uint CWP_SKIPDISABLED = 0x0002;
+        public const uint GA_ROOT = 2;
         public const int ASFW_ANY = -1;
 
         public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
@@ -6288,6 +7430,12 @@ namespace PcControlMcp
         public static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint uFlags);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr WindowFromPoint(POINT Point);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
         public static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
 
         [DllImport("user32.dll")]
@@ -6301,6 +7449,12 @@ namespace PcControlMcp
 
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetKeyboardLayout(uint idThread);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern short VkKeyScanEx(char ch, IntPtr dwhkl);
 
         [DllImport("user32.dll")]
         public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
